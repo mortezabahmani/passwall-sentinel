@@ -40,12 +40,39 @@ case "$1" in
             echo "" >> "$LOG_FILE"
             echo "=== __BENCHMARK_COMPLETE__ ===" >> "$LOG_FILE"
             rm -f "$PID_FILE"
-        ) &
+        ) </dev/null >/dev/null 2>&1 &
         echo $! > "$PID_FILE"
         echo "OK"
         ;;
     bench-status)
         PID_FILE="/var/run/pwsentinel/benchmark.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "RUNNING"
+        else
+            echo "IDLE"
+        fi
+        ;;
+    start-apply)
+        STATE_DIR="/var/run/pwsentinel"
+        mkdir -p "$STATE_DIR"
+        LOG_FILE="${STATE_DIR}/apply.log"
+        PID_FILE="${STATE_DIR}/apply.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "ALREADY_RUNNING"
+            exit 0
+        fi
+        echo "=== Applying Recommendations: $(date) ===" > "$LOG_FILE"
+        (
+            lua /usr/share/pwsentinel/main.lua apply >> "$LOG_FILE" 2>&1
+            echo "" >> "$LOG_FILE"
+            echo "=== __APPLY_COMPLETE__ ===" >> "$LOG_FILE"
+            rm -f "$PID_FILE"
+        ) </dev/null >/dev/null 2>&1 &
+        echo $! > "$PID_FILE"
+        echo "OK"
+        ;;
+    apply-status)
+        PID_FILE="/var/run/pwsentinel/apply.pid"
         if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
             echo "RUNNING"
         else

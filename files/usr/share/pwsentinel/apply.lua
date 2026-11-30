@@ -60,12 +60,12 @@ function M.apply(node_id, doh_url, doh_ip, direct_dns_ip)
 
     uci:commit("passwall2")
 
-    print("Step 5: Reloading PassWall 2 daemon (zero-downtime reload)...")
-    os.execute("/etc/init.d/passwall2 reload >/dev/null 2>&1")
+    print("Step 5: Restarting PassWall 2 service core...")
+    os.execute("/etc/init.d/passwall2 restart >/dev/null 2>&1")
 
-    print("Step 6: Armed verification timer (verifying connectivity up to 18s)...")
-    os.execute("sleep 3")
-    if verify_health(18) then
+    print("Step 6: Armed verification timer (verifying connectivity up to 25s)...")
+    os.execute("sleep 4")
+    if verify_health(25) then
         print("Verification SUCCESS! Internet connection is healthy and responsive.")
         return true, "Successfully applied and verified."
     else

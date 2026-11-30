@@ -345,12 +345,14 @@ return view.extend({
 		// Attach Event Listeners to Buttons after render
 		var view_node = m.render();
 		view_node.then(function(node) {
-			setTimeout(function() {
-				var btnBench = document.getElementById('btn-run-bench');
-				var btnApply = document.getElementById('btn-apply-rec');
-				var btnRollback = document.getElementById('btn-rollback');
+			function setupButtons(root) {
+				if (!root) return;
+				var btnBench = root.querySelector('#btn-run-bench');
+				var btnApply = root.querySelector('#btn-apply-rec');
+				var btnRollback = root.querySelector('#btn-rollback');
 
-				if (btnBench) {
+				if (btnBench && !btnBench._sentinel_bound) {
+					btnBench._sentinel_bound = true;
 					btnBench.addEventListener('click', function(ev) {
 						ev.preventDefault();
 						var outputPre = E('pre', {
@@ -364,10 +366,36 @@ return view.extend({
 							outputPre
 						]);
 
-						// 1. Trigger background benchmark (immune to HTTP script_timeout)
-						fs.exec_direct('/usr/bin/pwsentinel', ['start-bench'], 'text').then(function(res) {
+						// 1. Trigger background benchmark via native ubus exec (immune to HTTP script_timeout)
+						fs.exec('/usr/bin/pwsentinel', ['start-bench']).then(function(res) {
+							if (res && res.code !== 0) {
+								throw new Error(res.stderr || ('Command exited with code ' + res.code));
+							}
+
 							var pollTimer = null;
+							var pollCount = 0;
+							var isFinished = false;
+
+							var showFinishedModal = function() {
+								if (isFinished) return;
+								isFinished = true;
+								if (pollTimer) clearInterval(pollTimer);
+								modalStatus.className = '';
+								modalStatus.innerHTML = '<span style="color:#28a745; font-weight:bold;">✔ ' + _('Benchmark completed successfully!') + '</span>';
+								ui.showModal(_('Benchmark Finished'), [
+									modalStatus,
+									outputPre,
+									E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
+										E('button', {
+											'class': 'btn btn-primary',
+											'click': function() { location.reload(); }
+										}, _('Refresh View & Show Tables'))
+									])
+								]);
+							};
+
 							var checkPoll = function() {
+								pollCount++;
 								if (!document.body.contains(outputPre)) {
 									if (pollTimer) clearInterval(pollTimer);
 									return;
@@ -380,24 +408,20 @@ return view.extend({
 										outputPre.scrollTop = outputPre.scrollHeight;
 
 										if (logContent.indexOf('__BENCHMARK_COMPLETE__') !== -1) {
-											if (pollTimer) clearInterval(pollTimer);
-											modalStatus.className = '';
-											modalStatus.innerHTML = '<span style="color:#28a745; font-weight:bold;">✔ ' + _('Benchmark completed successfully!') + '</span>';
-											ui.showModal(_('Benchmark Finished'), [
-												modalStatus,
-												outputPre,
-												E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
-													E('button', {
-														'class': 'btn btn-primary',
-														'click': function() { location.reload(); }
-													}, _('Refresh View & Show Tables'))
-												])
-											]);
+											showFinishedModal();
+											return;
 										}
 									}
-								}).catch(function() {
-									// ignore read error while log is initializing
-								});
+
+									// Every 5 polls, check daemon status as fallback
+									if (pollCount % 5 === 0 && pollCount > 10) {
+										fs.exec('/usr/bin/pwsentinel', ['bench-status']).then(function(statusRes) {
+											if (statusRes && statusRes.stdout && statusRes.stdout.trim() === 'IDLE') {
+												showFinishedModal();
+											}
+										}).catch(function() {});
+									}
+								}).catch(function() {});
 							};
 
 							pollTimer = setInterval(checkPoll, 1000);
@@ -409,63 +433,108 @@ return view.extend({
 					});
 				}
 
-				if (btnApply) {
+				if (btnApply && !btnApply._sentinel_bound) {
+					btnApply._sentinel_bound = true;
 					btnApply.addEventListener('click', function(ev) {
 						ev.preventDefault();
 						var applyPre = E('pre', {
-							'style': 'max-height:320px; overflow-y:auto; background:#181818; color:#38ef7d; padding:12px; border-radius:6px; font-size:0.85em; font-family:monospace; white-space:pre-wrap; margin-top:10px;'
-						}, _('Initiating configuration apply with safety snapshot...\n'));
+							'style': 'max-height:360px; overflow-y:auto; background:#181818; color:#38ef7d; padding:12px; border-radius:6px; font-size:0.85em; font-family:monospace; white-space:pre-wrap; margin-top:10px;'
+						}, _('Initiating background configuration apply...\n'));
+
+						var applyStatus = E('p', { 'class': 'spinning' }, _('Applying best node and DNS to PassWall 2 with safety snapshot and armed rollback...'));
 
 						ui.showModal(_('Applying Recommendation...'), [
-							E('p', { 'class': 'spinning' }, _('Applying best node and DNS to PassWall 2 with 60-second armed rollback...')),
+							applyStatus,
 							applyPre
 						]);
 
-						fs.exec_direct('/usr/bin/pwsentinel', ['apply'], 'text', false, true, function(xhr) {
-							if (xhr.responseText) {
-								applyPre.textContent = xhr.responseText;
-								applyPre.scrollTop = applyPre.scrollHeight;
+						fs.exec('/usr/bin/pwsentinel', ['start-apply']).then(function(res) {
+							if (res && res.code !== 0) {
+								throw new Error(res.stderr || ('Command exited with code ' + res.code));
 							}
-						}).then(function(res) {
-							applyPre.textContent = res || _('Applied successfully.');
-							applyPre.scrollTop = applyPre.scrollHeight;
-							ui.showModal(_('Apply Finished'), [
-								applyPre,
-								E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
-									E('button', {
-										'class': 'btn btn-primary',
-										'click': function() { location.reload(); }
-									}, _('Done & Refresh View'))
-								])
-							]);
+
+							var applyPollTimer = null;
+							var applyPollCount = 0;
+							var isApplyFinished = false;
+
+							var showApplyFinished = function(isSuccess) {
+								if (isApplyFinished) return;
+								isApplyFinished = true;
+								if (applyPollTimer) clearInterval(applyPollTimer);
+								applyStatus.className = '';
+								applyStatus.innerHTML = isSuccess ?
+									'<span style="color:#28a745; font-weight:bold;">✔ ' + _('Applied and verified successfully!') + '</span>' :
+									'<span style="color:#ffc107; font-weight:bold;">⚠ ' + _('Apply completed with warning / rollback.') + '</span>';
+								ui.showModal(_('Apply Finished'), [
+									applyStatus,
+									applyPre,
+									E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
+										E('button', {
+											'class': 'btn btn-primary',
+											'click': function() { location.reload(); }
+										}, _('Done & Refresh View'))
+									])
+								]);
+							};
+
+							var checkApplyPoll = function() {
+								applyPollCount++;
+								if (!document.body.contains(applyPre)) {
+									if (applyPollTimer) clearInterval(applyPollTimer);
+									return;
+								}
+								fs.read('/var/run/pwsentinel/apply.log').catch(function() {
+									return fs.read('/tmp/run/pwsentinel/apply.log');
+								}).then(function(logContent) {
+									if (logContent && typeof(logContent) === 'string') {
+										applyPre.textContent = logContent.replace('=== __APPLY_COMPLETE__ ===', '');
+										applyPre.scrollTop = applyPre.scrollHeight;
+
+										if (logContent.indexOf('__APPLY_COMPLETE__') !== -1) {
+											var isSuccess = (logContent.indexOf('SUCCESS') !== -1);
+											showApplyFinished(isSuccess);
+											return;
+										}
+									}
+
+									// Every 5 polls, check daemon status as fallback
+									if (applyPollCount % 5 === 0 && applyPollCount > 8) {
+										fs.exec('/usr/bin/pwsentinel', ['apply-status']).then(function(statusRes) {
+											if (statusRes && statusRes.stdout && statusRes.stdout.trim() === 'IDLE') {
+												showApplyFinished(true);
+											}
+										}).catch(function() {});
+									}
+								}).catch(function() {});
+							};
+
+							applyPollTimer = setInterval(checkApplyPoll, 1000);
+							checkApplyPoll();
 						}).catch(function(err) {
-							var msg = err.message || String(err);
-							if (msg.indexOf('aborted') !== -1 || msg.indexOf('timed out') !== -1) {
-								applyPre.textContent += '\n\n' + _('PassWall 2 reloaded its routing core. Network connection momentarily refreshed.\nVerifying router state and reloading page in 4 seconds...');
-								setTimeout(function() {
-									location.reload();
-								}, 4000);
-							} else {
-								ui.addNotification(null, E('p', _('Apply failed: ') + msg), 'error');
-								ui.hideModal();
-							}
+							ui.addNotification(null, E('p', _('Failed to start apply: ') + (err.message || err)), 'error');
+							ui.hideModal();
 						});
 					});
 				}
 
-				if (btnRollback) {
+				if (btnRollback && !btnRollback._sentinel_bound) {
+					btnRollback._sentinel_bound = true;
 					btnRollback.addEventListener('click', function(ev) {
 						ev.preventDefault();
 						if (!confirm(_('Are you sure you want to rollback PassWall 2 to the previous safety snapshot?'))) return;
-						fs.exec_direct('/usr/bin/pwsentinel', ['rollback'], 'text').then(function(res) {
-							ui.addNotification(null, E('p', res || _('Rollback executed successfully.')), 'info');
+						fs.exec('/usr/bin/pwsentinel', ['rollback']).then(function(res) {
+							var msg = (res && res.stdout) ? res.stdout.trim() : _('Rollback executed successfully.');
+							ui.addNotification(null, E('p', msg), 'info');
 							setTimeout(function() { location.reload(); }, 1500);
 						}).catch(function(err) {
 							ui.addNotification(null, E('p', _('Rollback failed: ') + (err.message || err)), 'error');
 						});
 					});
 				}
-			}, 300);
+			}
+
+			setupButtons(node);
+			setTimeout(function() { setupButtons(document); }, 200);
 		});
 
 		return view_node;
