@@ -3,19 +3,20 @@
 'require form';
 'require fs';
 'require ui';
+'require uci';
 
 return view.extend({
 	load: function() {
 		return Promise.all([
-			fs.read('/etc/config/passwall2').catch(function() { return ''; }),
-			fs.read('/etc/config/pwsentinel').catch(function() { return ''; }),
-			fs.read('/var/run/pwsentinel/latest_benchmark.json').catch(function() { return null; })
+			uci.load('passwall2').catch(function() { return null; }),
+			uci.load('pwsentinel').catch(function() { return null; }),
+			fs.read('/var/run/pwsentinel/latest_benchmark.json').catch(function() {
+				return fs.read('/tmp/run/pwsentinel/latest_benchmark.json');
+			}).catch(function() { return null; })
 		]);
 	},
 
 	render: function(data) {
-		var passwall_cfg = data[0] || '';
-		var sentinel_cfg = data[1] || '';
 		var bench_raw = data[2];
 		var bench_data = null;
 
@@ -27,33 +28,26 @@ return view.extend({
 			}
 		}
 
-		// Helper to extract UCI value from text
-		function getUciVal(text, section, option) {
-			var regex = new RegExp("config\\s+" + section + "[\\s\\S]*?option\\s+" + option + "\\s+'([^']+)'", "i");
-			var match = text.match(regex);
-			return match ? match[1] : null;
-		}
-
-		function getNamedUciVal(text, opt_name) {
-			var regex = new RegExp("option\\s+" + opt_name + "\\s+'([^']+)'", "i");
-			var match = text.match(regex);
-			return match ? match[1] : null;
-		}
-
-		// Current State
-		var current_node_id = getNamedUciVal(passwall_cfg, 'default_node') || 'None';
+		// Current State from PassWall 2 UCI
+		var current_node_id = uci.get('passwall2', 'rulenode', 'default_node') || 'None';
 		var current_node_name = 'Unknown';
 		if (current_node_id !== 'None') {
-			var r_match = passwall_cfg.match(new RegExp("config\\s+nodes\\s+'?" + current_node_id + "'?[\\s\\S]*?option\\s+remarks\\s+'([^']+)'", "i"));
-			if (r_match) current_node_name = r_match[1];
+			current_node_name = uci.get('passwall2', current_node_id, 'remarks') || current_node_id;
 		}
-		var current_doh = getNamedUciVal(passwall_cfg, 'remote_dns_doh') || 'None';
+		var current_doh = uci.get('passwall2', '@global[0]', 'remote_dns_doh') || 'None';
 
-		var best_node_name = getNamedUciVal(sentinel_cfg, 'best_node_name') || 'Pending First Check';
-		var best_doh = getNamedUciVal(sentinel_cfg, 'best_doh_url') || 'None';
-		var best_direct = getNamedUciVal(sentinel_cfg, 'best_direct_dns') || 'None';
-		var last_run = getNamedUciVal(sentinel_cfg, 'last_run_time') || 'Never';
-		var auto_apply = (getNamedUciVal(sentinel_cfg, 'auto_apply') === '1');
+		// Sentinel Proposed State (from UCI or latest benchmark JSON fallback)
+		var best_node_name = uci.get('pwsentinel', 'main', 'best_node_name') ||
+			(bench_data && bench_data.best_node ? bench_data.best_node.remarks : 'Pending First Check');
+		var best_node_id = uci.get('pwsentinel', 'main', 'best_node_id') ||
+			(bench_data && bench_data.best_node ? bench_data.best_node.id : 'None');
+		var best_doh = uci.get('pwsentinel', 'main', 'best_doh_url') ||
+			(bench_data && bench_data.best_doh ? bench_data.best_doh.doh : 'None');
+		var best_direct = uci.get('pwsentinel', 'main', 'best_direct_dns') ||
+			(bench_data && bench_data.best_direct ? bench_data.best_direct.ip : 'None');
+		var last_run = uci.get('pwsentinel', 'main', 'last_run_time') ||
+			(bench_data && bench_data.timestamp ? bench_data.timestamp : 'Never');
+		var auto_apply = (uci.get('pwsentinel', 'main', 'auto_apply') === '1');
 
 		var m = new form.Map('pwsentinel', _('PassWall Sentinel'),
 			_('Intelligent automated optimizer and failsafe watchdog for PassWall 2. Periodically tests nodes and DNS servers through isolated WAN to select the fastest, lowest-jitter configuration.'));
@@ -148,6 +142,10 @@ return view.extend({
 					var row_style = is_best ? 'background:rgba(40,167,69,0.12); font-weight:bold;' : '';
 					var badge = is_best ? '<span class="badge" style="background:#28a745;color:#fff;padding:2px 8px;border-radius:4px;font-weight:bold;">🏆 Winner #1</span>' : '<span class="badge" style="background:#6c757d;color:#fff;padding:2px 6px;border-radius:4px;">#' + (i + 1) + '</span>';
 
+					var status_badge = (n.status === 'OK') ? '<span style="color:#28a745;font-weight:bold;">✔ OK</span>' :
+						((n.status === 'TCP_ONLY') ? '<span style="color:#17a2b8;font-weight:bold;">⚡ TCP Reachable</span>' :
+						'<span style="color:#dc3545;font-weight:bold;">✖ ' + (n.status || 'FAIL') + '</span>');
+
 					html += '<tr class="tr cbi-section-table-row" style="' + row_style + '">' +
 						'<td class="td">' + badge + '</td>' +
 						'<td class="td"><strong>' + (n.remarks || 'Unknown') + '</strong><br><small style="color:#888;">ID: ' + n.id + '</small></td>' +
@@ -156,7 +154,7 @@ return view.extend({
 						'<td class="td">' + (typeof(n.jitter) === 'number' ? n.jitter.toFixed(1) + ' ms' : '< 1 ms') + '</td>' +
 						'<td class="td">' + (typeof(n.ttfb) === 'number' ? n.ttfb.toFixed(1) + ' ms' : (n.ttfb || 'N/A')) + '</td>' +
 						'<td class="td">' + (typeof(n.score) === 'number' ? n.score.toFixed(1) : 'N/A') + '</td>' +
-						'<td class="td">' + (n.status === 'OK' ? '<span style="color:#28a745;font-weight:bold;">✔ OK</span>' : '<span style="color:#dc3545;font-weight:bold;">✖ ' + n.status + '</span>') + '</td>' +
+						'<td class="td">' + status_badge + '</td>' +
 					'</tr>';
 				}
 			}

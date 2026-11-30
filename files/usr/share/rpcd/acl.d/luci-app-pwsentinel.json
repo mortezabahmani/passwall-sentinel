@@ -11,7 +11,8 @@
 				"/usr/bin/pwsentinel *": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "read", "exec" ]
+				"file": [ "read", "exec" ],
+				"uci": [ "get" ]
 			}
 		},
 		"write": {
@@ -26,7 +27,8 @@
 				"/etc/init.d/pwsentinel *": [ "exec" ]
 			},
 			"ubus": {
-				"file": [ "read", "write", "exec" ]
+				"file": [ "read", "write", "exec" ],
+				"uci": [ "get", "set", "commit" ]
 			}
 		}
 	}

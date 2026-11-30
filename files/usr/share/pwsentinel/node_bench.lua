@@ -53,7 +53,7 @@ local function deep_test_node(node_id)
     os.execute("sleep 1")
 
     local curl_cmd = string.format(
-        "curl --connect-timeout 2 --max-time 3 -s -w '%%{http_code}:%%{time_starttransfer}' -x socks5h://127.0.0.1:%d 'http://www.apple.com/library/test/success.html' 2>/dev/null",
+        "curl --connect-timeout 3 --max-time 5 -s -w '%%{http_code}:%%{time_starttransfer}' -x socks5h://127.0.0.1:%d 'http://www.apple.com/library/test/success.html' 2>/dev/null",
         test_port
     )
     local f = io.popen(curl_cmd)
@@ -64,7 +64,7 @@ local function deep_test_node(node_id)
     if code ~= "200" and code ~= "204" then
         -- Fallback secondary probe to Google generate_204
         local curl_fb = string.format(
-            "curl --connect-timeout 2 --max-time 3 -s -w '%%{http_code}:%%{time_starttransfer}' -x socks5h://127.0.0.1:%d 'https://www.google.com/generate_204' 2>/dev/null",
+            "curl --connect-timeout 3 --max-time 5 -s -w '%%{http_code}:%%{time_starttransfer}' -x socks5h://127.0.0.1:%d 'https://www.google.com/generate_204' 2>/dev/null",
             test_port
         )
         local f_fb = io.popen(curl_fb)
@@ -161,7 +161,7 @@ function M.run(opts)
 
     -- 3. Phase 2: Deep test candidates until we reach target working nodes
     local target_working = math.min(max_candidates, #active_nodes)
-    local max_attempts = math.min(target_working * 3, #active_nodes)
+    local max_attempts = math.min(target_working * 6, #active_nodes)
     local candidates = {}
     local tested_count = 0
 
@@ -202,9 +202,26 @@ function M.run(opts)
     table.sort(candidates, function(a, b) return a.score < b.score end)
     local best_node = candidates[1]
 
+    -- If no candidates passed deep test, include top TCP reachable nodes for visibility
+    local result_nodes = {}
+    for _, c in ipairs(candidates) do
+        table.insert(result_nodes, c)
+    end
+    if #result_nodes == 0 then
+        for i = 1, math.min(max_candidates, #active_nodes) do
+            local an = active_nodes[i]
+            an.status = an.status or "TCP_ONLY"
+            an.score = an.tcp_rtt + ((an.jitter or 0) * 0.5)
+            table.insert(result_nodes, an)
+        end
+        if #result_nodes > 0 and not best_node then
+            best_node = result_nodes[1]
+        end
+    end
+
     return {
         best_node = best_node,
-        candidates = candidates,
+        candidates = result_nodes,
         total_nodes = #nodes,
         reachable_nodes = #active_nodes
     }
