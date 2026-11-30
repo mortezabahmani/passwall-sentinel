@@ -25,6 +25,33 @@ EOF
 }
 
 case "$1" in
+    start-bench)
+        STATE_DIR="/var/run/pwsentinel"
+        mkdir -p "$STATE_DIR"
+        LOG_FILE="${STATE_DIR}/benchmark.log"
+        PID_FILE="${STATE_DIR}/benchmark.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "ALREADY_RUNNING"
+            exit 0
+        fi
+        echo "=== Benchmark Initiated: $(date) ===" > "$LOG_FILE"
+        (
+            lua /usr/share/pwsentinel/main.lua check "$2" >> "$LOG_FILE" 2>&1
+            echo "" >> "$LOG_FILE"
+            echo "=== __BENCHMARK_COMPLETE__ ===" >> "$LOG_FILE"
+            rm -f "$PID_FILE"
+        ) &
+        echo $! > "$PID_FILE"
+        echo "OK"
+        ;;
+    bench-status)
+        PID_FILE="/var/run/pwsentinel/benchmark.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "RUNNING"
+        else
+            echo "IDLE"
+        fi
+        ;;
     check|test-nodes|test-dns|status|apply)
         lua /usr/share/pwsentinel/main.lua "$1" "$2"
         ;;

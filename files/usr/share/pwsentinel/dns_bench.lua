@@ -10,12 +10,12 @@ local q_packet = string.char(
     0x00, 0x01, 0x00, 0x01
 )
 
-local function test_udp_direct(ip, mark)
+local function test_udp_direct(ip, iface)
     local s = nixio.socket("inet", "dgram")
     if not s then return nil, "SOCK_ERR" end
+    if iface then pcall(function() s:setopt("socket", "bindtodevice", iface) end) end
     s:setopt("socket", "rcvtimeo", 2)
     s:setopt("socket", "sndtimeo", 2)
-    if mark then pcall(function() s:setopt("socket", "mark", mark) end) end
 
     local t0, u0 = nixio.gettimeofday()
     local ok = s:sendto(q_packet, ip, 53)
@@ -28,25 +28,30 @@ local function test_udp_direct(ip, mark)
 
     -- Poisoning check for Iranian censorship fake IP injection
     local poisoned = false
-    if res:find(string.char(188, 114, 98)) or res:find(string.char(10, 10, 34)) then
+    if res:find(string.char(188, 114, 98)) or
+       res:find(string.char(10, 10, 34)) or
+       res:find(string.char(10, 10, 35)) then
         poisoned = true
     end
 
     return dt, poisoned and "POISONED" or "OK"
 end
 
-local function test_tcp_direct(ip, mark)
+local function test_tcp_direct(ip, iface)
     local s = nixio.socket("inet", "stream")
     if not s then return nil, "SOCK_ERR" end
-    s:setopt("socket", "rcvtimeo", 2)
-    s:setopt("socket", "sndtimeo", 2)
-    if mark then pcall(function() s:setopt("socket", "mark", mark) end) end
+    if iface then pcall(function() s:setopt("socket", "bindtodevice", iface) end) end
+    s:setblocking(false)
 
     local t0, u0 = nixio.gettimeofday()
-    local ok = s:connect(ip, 53)
+    s:connect(ip, 53)
+    local fds = { { fd = s, events = nixio.poll_flags("out") } }
+    local poll_res = nixio.poll(fds, 800)
+    local err = s:getopt("socket", "error")
     local t1, u1 = nixio.gettimeofday()
     s:close()
-    if ok then
+
+    if poll_res and poll_res > 0 and (err == 0 or err == nil) then
         local dt = ((t1 - t0) * 1000) + ((u1 - u0) / 1000)
         return dt, "OK"
     else
@@ -54,10 +59,10 @@ local function test_tcp_direct(ip, mark)
     end
 end
 
-local function test_doh_direct(doh_url, mark, iface)
+local function test_doh_direct(doh_url, iface)
     if not doh_url then return nil, "N/A" end
     local if_flag = iface and string.format("--interface %s", iface) or ""
-    local cmd = string.format("curl -s -w '%%{http_code}:%%{time_total}' -o /dev/null -H 'accept: application/dns-message' --connect-timeout 2 --max-time 3 %s '%s?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB' 2>/dev/null", if_flag, doh_url)
+    local cmd = string.format("curl -s -w '%%{http_code}:%%{time_total}' -o /dev/null -H 'accept: application/dns-message' --connect-timeout 1 --max-time 1.5 %s '%s?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB' 2>/dev/null", if_flag, doh_url)
     local f = io.popen(cmd)
     local out = f:read("*a") or ""
     f:close()
@@ -73,14 +78,13 @@ end
 
 function M.run(opts)
     opts = opts or {}
-    local mark = opts.mark or 255
     local iface = opts.iface or "wan"
+    local allow_domestic_as_primary = (opts.allow_domestic_as_primary == true or opts.allow_domestic_as_primary == "1")
     local results = {}
-    local best_doh = nil
-    local best_tcp = nil
-    local best_udp = nil
+    local best_foreign_doh = nil
+    local best_foreign_tcp = nil
+    local best_foreign_udp = nil
     local best_domestic = nil
-    local best_direct = nil
 
     if not opts.quiet then
         print(string.format("%-34s | %-16s | %-12s | %-12s", "DNS Provider", "UDP 53 (Direct)", "TCP 53 (Direct)", "DoH 443 (Direct)"))
@@ -88,9 +92,9 @@ function M.run(opts)
     end
 
     for _, p in ipairs(dns_list) do
-        local u_time, u_status = test_udp_direct(p.ip, mark)
-        local t_time, t_status = test_tcp_direct(p.ip, mark)
-        local d_time, d_status = test_doh_direct(p.doh, mark, iface)
+        local u_time, u_status = test_udp_direct(p.ip, iface)
+        local t_time, t_status = test_tcp_direct(p.ip, iface)
+        local d_time, d_status = test_doh_direct(p.doh, iface)
 
         local entry = {
             name = p.name,
@@ -106,28 +110,29 @@ function M.run(opts)
         }
         table.insert(results, entry)
 
-        -- Evaluate best DoH (foreign, working, lowest latency)
-        if d_status == "OK" and d_time then
-            if not best_doh or d_time < (best_doh.doh_time or 9999) then
-                best_doh = entry
-            end
-        end
-
-        -- Evaluate best TCP (clean, working, lowest latency)
-        if t_status == "OK" and t_time then
-            if not best_tcp or t_time < (best_tcp.tcp_time or 9999) then
-                best_tcp = entry
-            end
-        end
-
-        -- Evaluate best UDP (clean, working, not poisoned, lowest latency)
-        if u_status == "OK" and u_time then
-            if not best_udp or u_time < (best_udp.udp_time or 9999) then
-                best_udp = entry
-            end
-            if p.type == "domestic" then
+        if p.type == "domestic" then
+            if u_status == "OK" and u_time then
                 if not best_domestic or u_time < (best_domestic.udp_time or 9999) then
                     best_domestic = entry
+                end
+            end
+        else
+            -- Foreign / International resolvers
+            if d_status == "OK" and d_time then
+                if not best_foreign_doh or d_time < (best_foreign_doh.doh_time or 9999) then
+                    best_foreign_doh = entry
+                end
+            end
+
+            if t_status == "OK" and t_time then
+                if not best_foreign_tcp or t_time < (best_foreign_tcp.tcp_time or 9999) then
+                    best_foreign_tcp = entry
+                end
+            end
+
+            if u_status == "OK" and u_time then
+                if not best_foreign_udp or u_time < (best_foreign_udp.udp_time or 9999) then
+                    best_foreign_udp = entry
                 end
             end
         end
@@ -140,13 +145,21 @@ function M.run(opts)
         end
     end
 
-    best_direct = best_domestic or best_udp
+    -- Strict Primary DNS Policy:
+    -- Unless domestic primary is explicitly requested by user configuration,
+    -- direct DNS is always selected from verified unpoisoned international resolvers.
+    local best_direct = nil
+    if allow_domestic_as_primary then
+        best_direct = best_domestic or best_foreign_udp or best_foreign_tcp
+    else
+        best_direct = best_foreign_udp or best_foreign_tcp or best_foreign_doh
+    end
 
     return {
         results = results,
-        best_doh = best_doh,
-        best_tcp = best_tcp,
-        best_udp = best_udp,
+        best_doh = best_foreign_doh,
+        best_tcp = best_foreign_tcp,
+        best_udp = best_foreign_udp,
         best_domestic = best_domestic,
         best_direct = best_direct
     }

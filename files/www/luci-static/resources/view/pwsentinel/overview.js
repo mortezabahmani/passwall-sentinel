@@ -1,52 +1,64 @@
 'use strict';
 'require view';
 'require form';
-'require uci';
-'require ui';
 'require fs';
+'require ui';
 
 return view.extend({
 	load: function() {
 		return Promise.all([
-			uci.load('pwsentinel'),
-			uci.load('passwall2'),
-			fs.read('/var/run/pwsentinel/latest_benchmark.json').catch(function() {
-				return fs.read('/tmp/run/pwsentinel/latest_benchmark.json');
-			}).then(function(content) {
-				try {
-					return JSON.parse(content);
-				} catch(e) {
-					return null;
-				}
-			}).catch(function() {
-				return null;
-			})
+			fs.read('/etc/config/passwall2').catch(function() { return ''; }),
+			fs.read('/etc/config/pwsentinel').catch(function() { return ''; }),
+			fs.read('/var/run/pwsentinel/latest_benchmark.json').catch(function() { return null; })
 		]);
 	},
 
 	render: function(data) {
-		var m, s, o;
-		var bench_data = data[2] || null;
+		var passwall_cfg = data[0] || '';
+		var sentinel_cfg = data[1] || '';
+		var bench_raw = data[2];
+		var bench_data = null;
 
-		// 1. Fetch current status
-		var current_node_id = uci.get('passwall2', 'rulenode', 'default_node') || 'None';
+		if (bench_raw) {
+			try {
+				bench_data = JSON.parse(bench_raw);
+			} catch(e) {
+				bench_data = null;
+			}
+		}
+
+		// Helper to extract UCI value from text
+		function getUciVal(text, section, option) {
+			var regex = new RegExp("config\\s+" + section + "[\\s\\S]*?option\\s+" + option + "\\s+'([^']+)'", "i");
+			var match = text.match(regex);
+			return match ? match[1] : null;
+		}
+
+		function getNamedUciVal(text, opt_name) {
+			var regex = new RegExp("option\\s+" + opt_name + "\\s+'([^']+)'", "i");
+			var match = text.match(regex);
+			return match ? match[1] : null;
+		}
+
+		// Current State
+		var current_node_id = getNamedUciVal(passwall_cfg, 'default_node') || 'None';
 		var current_node_name = 'Unknown';
 		if (current_node_id !== 'None') {
-			current_node_name = uci.get('passwall2', current_node_id, 'remarks') || current_node_id;
+			var r_match = passwall_cfg.match(new RegExp("config\\s+nodes\\s+'?" + current_node_id + "'?[\\s\\S]*?option\\s+remarks\\s+'([^']+)'", "i"));
+			if (r_match) current_node_name = r_match[1];
 		}
-		var current_doh = uci.get('passwall2', '@global[0]', 'remote_dns_doh') || 'None';
+		var current_doh = getNamedUciVal(passwall_cfg, 'remote_dns_doh') || 'None';
 
-		var best_node_id = uci.get('pwsentinel', 'main', 'best_node_id') || 'None';
-		var best_node_name = uci.get('pwsentinel', 'main', 'best_node_name') || 'None';
-		var best_doh = uci.get('pwsentinel', 'main', 'best_doh_url') || 'None';
-		var best_direct = uci.get('pwsentinel', 'main', 'best_direct_dns') || 'None';
-		var last_run = uci.get('pwsentinel', 'main', 'last_run_time') || 'Never';
-		var auto_apply = uci.get('pwsentinel', 'main', 'auto_apply') === '1';
+		var best_node_name = getNamedUciVal(sentinel_cfg, 'best_node_name') || 'Pending First Check';
+		var best_doh = getNamedUciVal(sentinel_cfg, 'best_doh_url') || 'None';
+		var best_direct = getNamedUciVal(sentinel_cfg, 'best_direct_dns') || 'None';
+		var last_run = getNamedUciVal(sentinel_cfg, 'last_run_time') || 'Never';
+		var auto_apply = (getNamedUciVal(sentinel_cfg, 'auto_apply') === '1');
 
-		m = new form.Map('pwsentinel', _('PassWall Sentinel'),
-			_('Intelligent Failsafe Watchdog & Isolated Benchmark Engine for PassWall 2. Benchmarks nodes and 50 DNS providers via 100% direct WAN traffic without passing through active proxies.'));
+		var m = new form.Map('pwsentinel', _('PassWall Sentinel'),
+			_('Intelligent automated optimizer and failsafe watchdog for PassWall 2. Periodically tests nodes and DNS servers through isolated WAN to select the fastest, lowest-jitter configuration.'));
 
-		s = m.section(form.NamedSection, 'main', 'settings');
+		var s = m.section(form.NamedSection, 'main', 'settings');
 		s.anonymous = true;
 
 		// Tabs
@@ -55,7 +67,7 @@ return view.extend({
 		s.tab('failsafe', _('Failsafe & Anti-Brick'));
 
 		// --- TAB 1: DASHBOARD ---
-		o = s.taboption('dashboard', form.DummyValue, '_status_dashboard');
+		var o = s.taboption('dashboard', form.DummyValue, '_status_dashboard');
 		o.rawhtml = true;
 		o.cfgvalue = function() {
 			var badge_auto = auto_apply ?
@@ -82,7 +94,7 @@ return view.extend({
 					'<div>' +
 						'<strong>Last Check Time:</strong><br>' +
 						'<span style="font-size:1.0em; color:#495057;">' + last_run + '</span><br>' +
-						'<small style="color:#6c757d;">Direct Domestic DNS: ' + best_direct + '</small>' +
+						'<small style="color:#6c757d;">Direct International DNS: ' + best_direct + '</small>' +
 					'</div>' +
 				'</div>' +
 			'</div>';
@@ -120,14 +132,15 @@ return view.extend({
 					'<th class="th">Node Remarks</th>' +
 					'<th class="th">Protocol / Transport</th>' +
 					'<th class="th">Direct TCP Ping</th>' +
+					'<th class="th">Jitter</th>' +
 					'<th class="th">TTFB (Real Bypass)</th>' +
-					'<th class="th">Hardware Score</th>' +
+					'<th class="th">Composite Score</th>' +
 					'<th class="th">Status</th>' +
 				'</tr>';
 
 			var nodes = bench_data.nodes || [];
 			if (nodes.length === 0) {
-				html += '<tr class="tr"><td class="td" colspan="7">No active candidate nodes recorded.</td></tr>';
+				html += '<tr class="tr"><td class="td" colspan="8">No active candidate nodes recorded.</td></tr>';
 			} else {
 				for (var i = 0; i < Math.min(5, nodes.length); i++) {
 					var n = nodes[i];
@@ -140,6 +153,7 @@ return view.extend({
 						'<td class="td"><strong>' + (n.remarks || 'Unknown') + '</strong><br><small style="color:#888;">ID: ' + n.id + '</small></td>' +
 						'<td class="td">' + (n.protocol || '-') + ' / ' + (n.transport || 'raw') + '</td>' +
 						'<td class="td">' + (typeof(n.tcp_rtt) === 'number' ? n.tcp_rtt.toFixed(1) + ' ms' : 'N/A') + '</td>' +
+						'<td class="td">' + (typeof(n.jitter) === 'number' ? n.jitter.toFixed(1) + ' ms' : '< 1 ms') + '</td>' +
 						'<td class="td">' + (typeof(n.ttfb) === 'number' ? n.ttfb.toFixed(1) + ' ms' : (n.ttfb || 'N/A')) + '</td>' +
 						'<td class="td">' + (typeof(n.score) === 'number' ? n.score.toFixed(1) : 'N/A') + '</td>' +
 						'<td class="td">' + (n.status === 'OK' ? '<span style="color:#28a745;font-weight:bold;">✔ OK</span>' : '<span style="color:#dc3545;font-weight:bold;">✖ ' + n.status + '</span>') + '</td>' +
@@ -169,21 +183,20 @@ return view.extend({
 					}
 				} else {
 					foreign_dns.push(item);
-				}
-
-				if (item.doh_status === 'OK' && typeof(item.doh_time) === 'number') {
-					if (!best_doh_item || item.doh_time < (best_doh_item.doh_time || 9999)) {
-						best_doh_item = item;
+					if (item.doh_status === 'OK' && typeof(item.doh_time) === 'number') {
+						if (!best_doh_item || item.doh_time < (best_doh_item.doh_time || 9999)) {
+							best_doh_item = item;
+						}
 					}
-				}
-				if (item.tcp_status === 'OK' && typeof(item.tcp_time) === 'number') {
-					if (!best_tcp_item || item.tcp_time < (best_tcp_item.tcp_time || 9999)) {
-						best_tcp_item = item;
+					if (item.tcp_status === 'OK' && typeof(item.tcp_time) === 'number') {
+						if (!best_tcp_item || item.tcp_time < (best_tcp_item.tcp_time || 9999)) {
+							best_tcp_item = item;
+						}
 					}
-				}
-				if (item.udp_status === 'OK' && typeof(item.udp_time) === 'number') {
-					if (!best_udp_item || item.udp_time < (best_udp_item.udp_time || 9999)) {
-						best_udp_item = item;
+					if (item.udp_status === 'OK' && typeof(item.udp_time) === 'number') {
+						if (!best_udp_item || item.udp_time < (best_udp_item.udp_time || 9999)) {
+							best_udp_item = item;
+						}
 					}
 				}
 			}
@@ -199,19 +212,19 @@ return view.extend({
 
 				if (is_best_doh) {
 					d_style = 'background:rgba(23,162,184,0.12); font-weight:bold;';
-					badges.push('<span class="badge" style="background:#17a2b8;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">🛡️ Best DoH</span>');
+					badges.push('<span class="badge" style="background:#17a2b8;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">🛡️ Best Remote DoH</span>');
 				}
 				if (is_best_tcp) {
 					d_style = d_style || 'background:rgba(111,66,193,0.1); font-weight:bold;';
-					badges.push('<span class="badge" style="background:#6f42c1;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">🚀 Best TCP</span>');
+					badges.push('<span class="badge" style="background:#6f42c1;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">🚀 Best International TCP</span>');
 				}
 				if (is_best_udp) {
 					d_style = d_style || 'background:rgba(40,167,69,0.1); font-weight:bold;';
-					badges.push('<span class="badge" style="background:#28a745;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">⚡ Best UDP</span>');
+					badges.push('<span class="badge" style="background:#28a745;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">⚡ Best International UDP</span>');
 				}
 				if (is_best_dom) {
-					d_style = 'background:rgba(0,123,255,0.12); font-weight:bold;';
-					badges.push('<span class="badge" style="background:#007bff;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">🇮🇷 Best Domestic</span>');
+					d_style = 'background:rgba(0,123,255,0.08); font-weight:bold;';
+					badges.push('<span class="badge" style="background:#007bff;color:#fff;padding:2px 6px;border-radius:4px;margin-right:4px;">🇮🇷 Domestic (Reference Only)</span>');
 				}
 
 				if (d.udp_status === 'POISONED') {
@@ -226,7 +239,7 @@ return view.extend({
 
 				var udp_str = '-';
 				if (d.udp_status === 'POISONED') {
-					udp_str = '<span style="color:#dc3545;font-weight:bold;">POISONED (188.114.98.0)</span>';
+					udp_str = '<span style="color:#dc3545;font-weight:bold;">POISONED (Fake IP)</span>';
 				} else if (d.udp_status === 'OK' && typeof(d.udp_time) === 'number') {
 					udp_str = '<span style="color:#28a745;">' + d.udp_time.toFixed(1) + ' ms</span>';
 				} else {
@@ -248,7 +261,7 @@ return view.extend({
 
 			// --- TABLE 2: FOREIGN & INTERNATIONAL DNS (DIRECT WAN) ---
 			html += '<h3>🛡️ Foreign & International DNS Providers (Direct WAN Audit)</h3>';
-			html += '<p style="color:#6c757d;margin-bottom:8px;">Evaluates direct UDP 53 poisoning, TCP 53 fallback, and secure DoH 443 resolution against censorship firewalls.</p>';
+			html += '<p style="color:#6c757d;margin-bottom:8px;">Evaluates direct UDP 53 poisoning, TCP 53 fallback, and secure DoH 443 resolution against censorship firewalls. Only clean, unpoisoned international DNS are eligible as primary system or direct resolvers.</p>';
 			html += '<div class="table" style="width:100%; max-height:420px; overflow-y:auto; overflow-x:auto;">' +
 				'<table class="table cbi-section-table" style="width:100%;">' +
 				'<tr class="tr cbi-section-table-titles" style="position:sticky; top:0; background:#f0f0f0; z-index:2;">' +
@@ -266,8 +279,8 @@ return view.extend({
 			html += '</table></div><br><br>';
 
 			// --- TABLE 3: IRANIAN DOMESTIC & ANTI-SANCTION RESOLVERS ---
-			html += '<h3>🇮🇷 Domestic Iranian & Anti-Sanction DNS Providers (سامانه‌های تحریم‌شکن و داخلی)</h3>';
-			html += '<p style="color:#6c757d;margin-bottom:8px;">Domestic anti-sanction services (Shecan, Electro, Radar Game, 403.online, Begzar) bypass foreign 403 sanctions without proxying overhead.</p>';
+			html += '<h3>🇮🇷 Domestic Iranian Resolvers (سامانه‌های تحریم‌شکن - صرفاً جهت اطلاع)</h3>';
+			html += '<p style="color:#6c757d;margin-bottom:8px;">Domestic anti-sanction services (Shecan, Electro, Radar Game, 403.online, Begzar) are tested for informational reference only. As per router security policy, domestic resolvers are strictly prohibited from being applied as primary or direct DNS to prevent DNS tampering, ISP surveillance, and certificate breakage.</p>';
 			html += '<div class="table" style="width:100%; overflow-x:auto;">' +
 				'<table class="table cbi-section-table" style="width:100%;">' +
 				'<tr class="tr cbi-section-table-titles" style="background:#e8f4f8;">' +
@@ -293,6 +306,10 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('general', form.Flag, 'auto_apply', _('Auto-Apply Winners'), _('Automatically update PassWall 2 default_node and DNS without manual approval'));
+		o.default = '0';
+		o.rmempty = false;
+
+		o = s.taboption('general', form.Flag, 'use_domestic_as_primary', _('Allow Domestic DNS as Primary'), _('DANGEROUS: Permitting Iranian domestic DNS as primary exposes network to DNS hijacking and instability. Keep DISABLED for security.'));
 		o.default = '0';
 		o.rmempty = false;
 
@@ -338,32 +355,55 @@ return view.extend({
 						ev.preventDefault();
 						var outputPre = E('pre', {
 							'style': 'max-height:420px; overflow-y:auto; background:#181818; color:#38ef7d; padding:12px; border-radius:6px; font-size:0.85em; font-family:monospace; white-space:pre-wrap; margin-top:10px;'
-						}, _('Initiating isolated direct WAN benchmark...\n'));
+						}, _('Initiating background benchmark engine...\n'));
+
+						var modalStatus = E('p', { 'class': 'spinning' }, _('Benchmarking PassWall nodes and 50 direct DNS servers directly via WAN. Please wait...'));
 
 						ui.showModal(_('Running Isolated Benchmark...'), [
-							E('p', { 'class': 'spinning' }, _('Benchmarking PassWall nodes and 50 direct DNS servers directly via WAN. Please wait...')),
+							modalStatus,
 							outputPre
 						]);
 
-						fs.exec_direct('/usr/bin/pwsentinel', ['check'], 'text', false, true, function(xhr) {
-							if (xhr.responseText) {
-								outputPre.textContent = xhr.responseText;
-								outputPre.scrollTop = outputPre.scrollHeight;
-							}
-						}).then(function(res) {
-							outputPre.textContent = res || _('Benchmark finished successfully.');
-							outputPre.scrollTop = outputPre.scrollHeight;
-							ui.showModal(_('Benchmark Finished'), [
-								outputPre,
-								E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
-									E('button', {
-										'class': 'btn btn-primary',
-										'click': function() { location.reload(); }
-									}, _('Refresh View & Show Tables'))
-								])
-							]);
+						// 1. Trigger background benchmark (immune to HTTP script_timeout)
+						fs.exec_direct('/usr/bin/pwsentinel', ['start-bench'], 'text').then(function(res) {
+							var pollTimer = null;
+							var checkPoll = function() {
+								if (!document.body.contains(outputPre)) {
+									if (pollTimer) clearInterval(pollTimer);
+									return;
+								}
+								fs.read('/var/run/pwsentinel/benchmark.log').catch(function() {
+									return fs.read('/tmp/run/pwsentinel/benchmark.log');
+								}).then(function(logContent) {
+									if (logContent && typeof(logContent) === 'string') {
+										outputPre.textContent = logContent.replace('=== __BENCHMARK_COMPLETE__ ===', '');
+										outputPre.scrollTop = outputPre.scrollHeight;
+
+										if (logContent.indexOf('__BENCHMARK_COMPLETE__') !== -1) {
+											if (pollTimer) clearInterval(pollTimer);
+											modalStatus.className = '';
+											modalStatus.innerHTML = '<span style="color:#28a745; font-weight:bold;">✔ ' + _('Benchmark completed successfully!') + '</span>';
+											ui.showModal(_('Benchmark Finished'), [
+												modalStatus,
+												outputPre,
+												E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
+													E('button', {
+														'class': 'btn btn-primary',
+														'click': function() { location.reload(); }
+													}, _('Refresh View & Show Tables'))
+												])
+											]);
+										}
+									}
+								}).catch(function() {
+									// ignore read error while log is initializing
+								});
+							};
+
+							pollTimer = setInterval(checkPoll, 1000);
+							checkPoll();
 						}).catch(function(err) {
-							ui.addNotification(null, E('p', _('Benchmark failed: ') + (err.message || err)), 'error');
+							ui.addNotification(null, E('p', _('Failed to start benchmark: ') + (err.message || err)), 'error');
 							ui.hideModal();
 						});
 					});
