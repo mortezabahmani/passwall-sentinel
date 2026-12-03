@@ -1,138 +1,134 @@
 # PassWall Sentinel 🛡️⚡
+
 > **Autonomous Failsafe Watchdog & Isolated Benchmark Engine for OpenWrt & PassWall 2**  
-> *Self-healing network co-pilot featuring raw WAN isolated probing, active DNS poisoning detection, hardware-conscious protocol scoring, and zero-downtime armed rollback.*
+> *Self-healing router co-pilot with direct WAN interface-bound probing, active DNS poisoning detection, CPU-aware protocol scoring, async LuCI streaming, and armed rollback.*
 
 [![OpenWrt](https://img.shields.io/badge/OpenWrt-19.07%20--%2025.x%2B-blue.svg?logo=openwrt&logoColor=white)](https://openwrt.org)
 [![Architecture](https://img.shields.io/badge/Architecture-Universal%20(ARM%20%7C%20MIPS%20%7C%20x86)-orange.svg)]()
 [![Interface](https://img.shields.io/badge/LuCI-Modern%20JS%20Web%20UI-green.svg)]()
 [![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-red.svg)](LICENSE)
 
-[**نسخه فارسی (Persian Documentation)**](README.fa.md)
+[**نسخه فارسی (Persian README)**](README.fa.md) • [**Architecture Deep Dive**](docs/ARCHITECTURE.md) • [**Troubleshooting Guide**](docs/TROUBLESHOOTING.md) • [**Changelog**](CHANGELOG.md)
 
 ---
 
-## 🎯 The Real-World Problem
+## 🎯 Why PassWall Sentinel?
 
-When running an OpenWrt router powered by **PassWall 2** (sing-box / Xray core) to serve an entire household or office without client-side VPN apps, real-world operation inevitably encounters four major friction points:
+Running **PassWall 2** (`Xray` / `sing-box`) directly on an OpenWrt router gives every phone, TV, and laptop on your LAN seamless access without client apps—until real-world ISP conditions break it:
 
-1. **The 3 AM Sudden Outage:**  
-   Your active proxy node or CDN IP gets blocked or throttled by DPI firewalls in the middle of the night. Every connected smart TV, phone, and laptop loses internet connectivity until someone logs into LuCI with a computer to manually test and select an alternative node.
-2. **The 3-Second DNS Lag (Poisoning & Slow DoH):**  
-   Websites feel sluggish to begin loading. Unencrypted UDP port 53 packets are silently intercepted by ISP middleboxes and injected with fake IPs (DNS poisoning), while misconfigured foreign DoH resolvers suffer from TCP resets or 1.5+ second timeouts.
-3. **The Low-Power Router CPU Trap:**  
-   Imported subscriptions often default to heavy protocols like gRPC multiplexing or userspace QUIC/Hysteria2. Typical home routers (such as quad-core 716 MHz ARMv7 or MIPS chips) lack the cryptographic throughput to handle these without overheating, spiking load averages, and dropping packets.
-4. **Fear of Router Lockout:**  
-   One wrong click in proxy or firewall routing tables can disconnect you from the router completely, leaving factory reset as the only recovery option.
+1. **Midnight Node Blackouts:**  
+   Your active proxy node or CDN IP gets blocked or throttled overnight. Every device on the network drops offline until someone logs into LuCI and tests nodes one by one.
+2. **DNS Poisoning & Multi-Second Lag:**  
+   Plaintext UDP port 53 queries get hijacked with fake IPs by ISP middleboxes, while blocked or slow DoH resolvers add 1.5–2 seconds of stall before a page starts loading.
+3. **Low-Power Router CPU Bottlenecks:**  
+   Subscriptions often pick heavy protocols (gRPC multiplexing, userspace QUIC/Hysteria, or double-layered encryption). A modest 716 MHz ARMv7 or MIPS router overheats, throttles, and drops packets.
+4. **Fear of Locking Yourself Out:**  
+   Applying a broken node or DNS configuration can leave PassWall redirecting traffic into a dead tunnel, cutting off router internet access entirely.
 
----
-
-## 💡 What is PassWall Sentinel?
-
-**PassWall Sentinel** is a lightweight, zero-dependency background engine written in pure Lua and POSIX shell designed specifically for OpenWrt. It operates as an autonomous network co-pilot that continually benchmarks your subscription nodes and DNS resolvers **completely outside the active proxy tunnel**, selects the healthiest low-jitter configuration, applies it with an automated safety rollback timer, and guards against lockouts with an emergency bypass watchdog.
+**PassWall Sentinel** solves this cleanly in pure **Lua + POSIX Shell** (zero compilation, zero Python/Node overhead on the router). It benchmarks nodes and DNS servers **outside the active tunnel**, picks the lowest-latency CPU-friendly winner, verifies connectivity after applying changes with automatic snapshot rollback, and watches connection health in the background.
 
 ---
 
-## ⚙️ How It Works (Deep Technical Breakdown)
+## ⚙️ How It Works
 
 ```
-                       [ Physical WAN Interface ]
-                                    │ (SO_MARK = 255 / Raw WAN Routing)
-                                    ▼
-       ┌────────────────────────────────────────────────────────┐
-       │             PassWall Sentinel Audit Engine             │
-       ├────────────────────────────┬───────────────────────────┤
-       │  1. Direct WAN DNS Audit   │  2. Two-Phase Node Probe  │
-       │     • UDP 53 Poison Detect │     • Phase 1: TCP/Jitter │
-       │     • TCP 53 Fallback      │     • Phase 2: Real TTFB  │
-       │     • DoH 443 Resolution   │       (Ephemeral Port)    │
-       └────────────────────────────┴───────────────────────────┘
-                                    │
-                                    ▼
-                     [ Hardware-Conscious Scoring ]
-                                    │
-              ┌─────────────────────┴─────────────────────┐
-              ▼                                           ▼
-       [ Manual Review ]                         [ Auto-Apply Mode ]
-    (Dashboard & LuCI Modal)                  (60-Second Armed Rollback)
-                                                          │
-                                          ┌───────────────┴───────────────┐
-                                          ▼                               ▼
-                                  [ Verified Healthy ]         [ Emergency Rollback ]
-                                   (Internet Active)           (Reverts to Snapshot)
+                        [ Physical WAN Interface ]
+                        (SO_BINDTODEVICE / --interface)
+                                     │
+                                     ▼
+        ┌─────────────────────────────────────────────────────────┐
+        │              PassWall Sentinel Audit Engine             │
+        ├─────────────────────────────┬───────────────────────────┤
+        │  1. Direct WAN DNS Auditor  │  2. Two-Phase Node Probe  │
+        │     • UDP 53 Poison Detect  │     • Phase 1: TCP +      │
+        │     • TCP 53 Connect Check  │       Jitter (Non-block)  │
+        │     • DoH 443 Query Timing  │     • Phase 2: Real TTFB  │
+        │       (40 Foreign + 10 IR)  │       (Ephemeral SOCKS5)  │
+        └─────────────────────────────┴───────────────────────────┘
+                                     │
+                                     ▼
+                    [ Hardware-Conscious Composite Score ]
+                                     │
+             ┌───────────────────────┴───────────────────────┐
+             ▼                                               ▼
+      [ Manual Review ]                             [ Auto-Apply / UI Apply ]
+   (LuCI Dashboard & Logs)                      (Backup Snapshot + Restart + 25s Probe)
+                                                             │
+                                            ┌────────────────┴────────────────┐
+                                            ▼                                 ▼
+                                   [ Verified Online ]               [ Auto-Rollback ]
+                                    (Keep Settings)               (Restores UCI Backup)
 ```
 
-### 1. 100% Isolated WAN Benchmarking (`SO_MARK 255`)
-Testing a proxy node *through* an active proxy creates a recursive dependency loop and gives false readings. Sentinel forces all benchmark probes directly out the physical WAN interface using Linux socket firewall marks (`SO_MARK = 255`) and `SO_BINDTODEVICE`. This completely bypasses PassWall's `PREROUTING` transparent proxy tables (tproxy/redirect), ensuring zero interference with active user sessions.
+### 1. Direct WAN Isolation (Zero Interference with Active Users)
+Testing candidates *through* the currently active proxy creates false latency numbers and breaks if the current tunnel is dead. Sentinel forces direct Phase 1 TCP/DNS socket probes onto the physical WAN interface using `SO_BINDTODEVICE` (`direct_interface`, default `wan`) via `nixio`, and runs DoH `curl` probes with `--interface`. Active user sessions stay untouched.
 
-### 2. Two-Phase Node Screening
-* **Phase 1: Rapid TCP Ping & Jitter Screen:** Probes all nodes in your subscription using non-blocking asynchronous TCP sockets. Measures raw round-trip latency and network jitter in milliseconds, filtering out dead or unreachable endpoints in seconds.
-* **Phase 2: Ephemeral Sandbox Deep Test (Real TTFB):** Takes the top candidates and launches an isolated, temporary SOCKS5 proxy on `127.0.0.1:48950` via PassWall’s native backend. It executes a direct HTTP test to global endpoints (`apple.com` / `google.com`) to measure genuine **Time-to-First-Byte (TTFB)** through the tunnel, then tears down the temporary worker.
+### 2. Two-Phase Node Screening + `TCP_ONLY` Visibility Fallback
+* **Phase 1 — Rapid TCP & Jitter Screen (`node_bench.lua`):** Sends two rapid non-blocking TCP probes (1500 ms timeout) to every subscription node in `/etc/config/passwall2`. Measures average handshake RTT and jitter (`|rtt2 - rtt1|`), sorting reachable endpoints fastest-first.
+* **Phase 2 — Ephemeral SOCKS5 Deep Test:** Spawns an isolated temporary SOCKS5 listener on `127.0.0.1:48950` via PassWall 2's own backend (`NO_REC_PROCESS=1 /usr/share/passwall2/app.sh run_socks`). Tests genuine proxy **Time-to-First-Byte (TTFB)** against `http://www.apple.com/library/test/success.html` (with `https://www.google.com/generate_204` fallback, 3s connect / 5s max timeout), then cleans up the ephemeral worker and `/tmp/etc/passwall2/*url_test_*`.
+* **Resilient Search & Fallback:** Continues testing up to `max_nodes_to_test * 6` reachable candidates (default up to 30 attempts to collect 5 working nodes). If all deep HTTP probes fail during severe ISP filtering, Sentinel still preserves the top `max_nodes_to_test` Phase 1 nodes marked as `TCP_ONLY` so the dashboard table stays informative.
 
 ### 3. Hardware-Aware Composite Scoring
-Raw ping does not reflect real-world performance on resource-constrained routers. Sentinel computes a composite score:
-$$\text{Score} = (\text{TTFB} \times 0.5) + (\text{TCP Ping} \times 0.3) + (\text{Jitter} \times 0.5) + \text{Penalty}_{\text{CPU}}$$
-* **Lightweight protocols** (VLESS-Reality, Trojan-TCP) incur 0 penalty.
-* **Heavy multiplexing protocols** (gRPC, VMess encryption, user-space QUIC) receive dynamic penalties scaled for low-power ARMv7/MIPS CPUs to prevent thermal throttling and kernel packet drops.
+On embedded ARMv7/MIPS CPUs, raw ping is only half the story—transport overhead can choke a router under load:
 
-### 4. Direct DNS Auditor & Poisoning Detection
-Directly queries 50 curated international and domestic resolvers across three vectors:
-* **UDP 53 (Direct):** Detects GFW/ISP fake IP injection (e.g. `188.114.98.x`, `10.10.34.x`). Flagged poisoned resolvers are strictly excluded from system use.
-* **TCP 53 (Direct):** Evaluates TCP fallback resolution when UDP is corrupted.
-* **DoH 443 (Direct HTTPS):** Measures wire-format TLS query latencies to identify low-latency Anycast endpoints.
+$$\text{Score} = (\text{TTFB} \times 0.5) + (\text{TCP Ping} \times 0.3) + (\text{Jitter} \times 0.5) + \text{Penalty}_{\text{CPU}}$$
+
+| Protocol / Transport | CPU Penalty | Why |
+| :--- | :---: | :--- |
+| `VLESS` / `Trojan` (`raw`, `tcp`, `ws`, `httpupgrade`) | `0` | Lightweight framing, minimal userspace overhead |
+| `VMess` protocol | `+80` | Additional symmetric encryption/AEAD header layer (stacks with transport) |
+| `xhttp` / `splithttp` | `+100` | Split HTTP connection state overhead |
+| `gRPC` | `+120` | HTTP/2 frame multiplexing overhead on single-thread/low-clock cores |
+| `QUIC` / `h3` / `Hysteria` | `+180` | High userspace UDP packet processing load without kernel GSO/GRO |
+
+### 4. 50-Provider Direct DNS Auditor & Poisoning Detection
+Audits 40 international resolvers and 10 Iranian anti-sanction resolvers across three vectors:
+* **UDP 53 (Direct):** Sends a raw DNS A-record query (`example.com`, 2s timeout) and inspects response payload bytes for well-known Iranian censorship fake-IP injection prefixes (`188.114.98.*`, `10.10.34.*`, `10.10.35.*`). Matches are flagged `POISONED` and excluded from selection.
+* **TCP 53 (Direct):** Non-blocking TCP handshake check (800 ms poll) to verify fallback resolution when UDP 53 is throttled or poisoned.
+* **DoH 443 (Direct):** Wire-format DNS-over-HTTPS query via `curl` (1s connect / 1.5s max timeout) to measure true direct DoH availability and latency.
 
 > [!NOTE]
-> **Domestic Anti-Sanction Resolvers (Shecan, Electro, Begzar, etc.):** Benchmarked solely as an informational reference. By default, Sentinel strictly prohibits applying domestic resolvers as primary DNS to avoid ISP surveillance, MITM tampering, and broken SSL certificates.
+> **Strict Primary DNS Policy (`use_domestic_as_primary '0'`):** Iranian domestic resolvers (Shecan, Electro, 403.online, Begzar, Radar Game) are audited in a dedicated **Reference Only** table. Unless you explicitly enable `use_domestic_as_primary`, Sentinel strictly refuses to set domestic resolvers as primary or direct DNS, preventing ISP tampering and SSL breakage.
 
-### 5. Safe Configuration Apply & Armed Rollback
-When a new winner is applied (manually or automatically):
-1. **Safety Snapshot:** Creates an atomic backup of `/etc/config/passwall2`.
-2. **UCI Commit:** Updates `passwall2.rulenode.default_node` and `passwall2.@global[0].remote_dns_doh`.
-3. **Core Reload:** Restarts the proxy core without dropping router OS management.
-4. **Armed Health Verification:** Runs active internet health checks for up to 25 seconds. If external connectivity fails, it automatically reverts to the backup snapshot, preventing network blackouts.
-
-### 6. Emergency Watchdog (Anti-Brick Protection)
-A background daemon verifies internet reachability every 2 minutes. If consecutive health checks fail and reach the threshold, it immediately disables PassWall transparent redirection, restoring raw direct WAN access so you can always access your router.
+### 5. Safe Apply, Armed Rollback & Anti-Brick Failsafe
+* **Safe Apply (`apply.lua`):** Snapshots `/etc/config/passwall2` to `/var/run/pwsentinel/backup_passwall2.uci`, updates `passwall2.rulenode.default_node` and `passwall2.@global[0].remote_dns_doh`, runs `/etc/init.d/passwall2 restart`, waits 4 seconds, and actively checks external HTTP connectivity for up to **25 seconds**. If health verification fails, it automatically restores the UCI snapshot and reloads PassWall 2.
+* **Emergency Watchdog (`failsafe.sh`):** Runs every 2 minutes via cron (`*/2 * * * *`) when `enabled='1'` and `failsafe_enabled='1'`. On **failure #2**, it triggers a proactive auto-failover (`pwsentinel check --auto`). On reaching `failsafe_loss_threshold` (default `3` consecutive failures), it sets `passwall2.@global[0].enabled='0'` and reloads PassWall 2 to restore direct WAN access so you are never locked out.
 
 ---
 
-## 🔍 UCI Integration: Where Nodes Come From & Where Changes Go
+## 🔍 UCI Integration: Node Source & Target Settings
 
-Sentinel adheres strictly to OpenWrt's native **UCI (Unified Configuration Interface)** standards:
+Sentinel integrates natively with OpenWrt's UCI system so you never maintain duplicate node lists:
 
-* **Node Source:** Sentinel reads directly from `/etc/config/passwall2`. You enter your subscription links in PassWall 2 as usual (`Services -> PassWall 2 -> Node Subscribe`); Sentinel parses and benchmarks them without requiring duplicate links.
-* **Configuration Targets:**
-  * `passwall2.rulenode.default_node`: Main proxy node ID.
-  * `passwall2.@global[0].remote_dns_doh`: Remote DoH resolver URL and IP.
-  * `pwsentinel.main.*`: Sentinel settings and audit results.
+* **Where Nodes Come From:**  
+  Manage your subscriptions as usual in **PassWall 2** (`LuCI -> Services -> PassWall 2 -> Node Subscribe`). PassWall stores decoded nodes in `/etc/config/passwall2`, and Sentinel reads `config nodes` sections directly from there.
+* **Where Approved Changes Are Applied:**
+  * `passwall2.rulenode.default_node` ➔ Winning node ID (`Services -> PassWall 2 -> Basic Settings -> Main Node`)
+  * `passwall2.@global[0].remote_dns_doh` ➔ `<doh_url>,<doh_ip>` (`Services -> PassWall 2 -> DNS Settings -> Remote DNS`)
+  * `passwall2.@global[0].remote_dns_protocol` ➔ `'doh'`
+  * `pwsentinel.main.*` ➔ Audit metadata (`best_node_id`, `best_node_name`, `best_doh_url`, `best_doh_ip`, `best_direct_dns`, `last_run_time`)
 
 ---
 
-## 📊 Real-World Case Study (Google WiFi AC-1304 / IPQ4019)
+## 📊 Real-World Benchmark Example (Embedded ARMv7 Router)
 
-Real-world benchmark conducted on a quad-core ARM Cortex-A7 (716 MHz) router with 512 MB RAM under an Iranian ISP environment:
+Measured on a quad-core 716 MHz ARM Cortex-A7 OpenWrt router with 512 MB RAM:
 
-| Metric | Before Optimization | After Sentinel Optimization | Real-World Impact |
+| Metric | Unoptimized Setup | After PassWall Sentinel | Observed Improvement |
 | :--- | :--- | :--- | :--- |
-| **Active Protocol** | Trojan via gRPC (Heavy multiplexing) | VLESS via WebSocket + TLS | **Router CPU load dropped significantly** |
-| **Time-to-First-Byte (TTFB)** | 3,543 ms (~3.5s waiting) | **712 ms** | **~5x faster initial page loading** |
-| **Network Jitter / Ping** | Erratic: 230 ms – 429 ms | **118 ms** (stable) | **>2x lower and rock-solid latency** |
-| **Download Throughput** | 11.7 Mbps | **22.8 Mbps** | **~2x bandwidth throughput increase** |
-| **Remote DoH Resolution** | 1,711 ms (throttled endpoint) | **665 ms** (Cloudflare Anycast) | **Over 1 second saved on every DNS lookup** |
-| **DNS Poisoning Audit** | Unaware of corrupted UDP 53 | **Flagged poisoned servers automatically** | **Zero connection drops due to fake IPs** |
+| **Active Node Transport** | Trojan via `gRPC` | VLESS / Trojan via `WebSocket + TLS` | Lower CPU load, zero thermal throttling |
+| **Time-to-First-Byte (TTFB)** | ~3,543 ms | **712 ms** | **~5x faster page start** |
+| **Ping / Jitter** | 230–429 ms (erratic) | **118 ms** (stable) | **>2x lower latency & stable jitter** |
+| **Throughput** | 11.7 Mbps | **22.8 Mbps** | **~2x faster sustained throughput** |
+| **Remote DoH Resolution** | 1,711 ms (slow endpoint) | **600–665 ms** (Cloudflare Anycast) | **Over 1s saved per cold DNS lookup** |
+| **UDP 53 Safety** | Unaudited ISP fake IPs | Poisoned servers flagged & rejected | Prevents broken TLS & wrong routes |
 
 ---
 
-## 🚀 Installation & Quick Start
+## 🚀 Installation
 
-### 1. One-Liner Quick Install (Recommended)
-
-Connect to your OpenWrt router via SSH and execute:
-
-```sh
-curl -sSL https://raw.githubusercontent.com/mortezabahmani/passwall-sentinel/main/install.sh | sh
-```
-
-### 2. Manual Git Clone
+### Clone & Install on OpenWrt (ARM / MIPS / x86)
+Requires OpenWrt 19.07–25.x+ (`opkg` or modern `apk`), `passwall2`, `curl`, and `tcping`:
 
 ```sh
 git clone https://github.com/mortezabahmani/passwall-sentinel.git
@@ -140,37 +136,46 @@ cd passwall-sentinel
 sh install.sh
 ```
 
+What [`install.sh`](install.sh) does:
+1. Auto-detects `apk` (OpenWrt 25.x+) or `opkg` (OpenWrt 19.07–24.x) and installs missing dependencies (`curl`, `tcping`).
+2. Copies binaries, Lua modules, failsafe script, default UCI config (if absent), init script, RPCD ACL, LuCI menu entry, and LuCI JS view from `./files/` into system paths.
+3. Enables and starts `/etc/init.d/pwsentinel`, reloads `rpcd`, and clears `/tmp/luci-indexcache` and `/tmp/luci-modulecache/`.
+
+> [!TIP]
+> If your browser uses a theme with versioned static caching (such as `Proton2025`), hard-refresh (**Ctrl+F5**) after installation or updates, or run `touch /lib/apk/db/installed` on APK systems to bump LuCI's asset version tag.
+
 ---
 
 ## 🖥️ LuCI Web Interface
 
-Access the dashboard in your browser at:  
-`http://192.168.1.1/cgi-bin/luci/admin/services/pwsentinel`  
-*(Or navigate to **Services ➔ PassWall Sentinel** in LuCI)*
+Navigate to **Services ➔ PassWall Sentinel** in OpenWrt LuCI (`http://<router-ip>/cgi-bin/luci/admin/services/pwsentinel`).
 
-![PassWall Sentinel LuCI Interface](https://raw.githubusercontent.com/mortezabahmani/passwall-sentinel/main/docs/dashboard-preview.png)
+### Dashboard & Asynchronous Streaming
+Because a full 170+ node & 50-DNS audit takes ~90–120 seconds—and a full `/etc/init.d/passwall2 restart` takes ~39 seconds—both exceed OpenWrt's default **60s `uhttpd` script timeout** and **30s `rpcd` pipe timeout**. Sentinel avoids browser aborts (`XHR request aborted by browser`) by launching decoupled background workers via native `ubus` (`fs.exec`) and streaming live log files (`/var/run/pwsentinel/benchmark.log`, `apply.log`) every 1 second into the interactive modal.
 
-### Dashboard Features:
-* **Live Status Overview:** Real-time summary cards displaying active PassWall 2 node, active DoH server, latest benchmark winner, and last audit timestamp.
-* **`⚡ Run Benchmark Now`:** Spawns an asynchronous background benchmark with a live, real-time terminal modal. Completely immune to web-server timeout limits.
-* **`✅ Apply Recommendation`:** Applies the top-ranked node and DoH server with animated live logs and safety snapshot verification.
-* **`⏪ Rollback Snapshot`:** Instantly restores the previous working configuration with one click.
-* **Top Candidate Nodes Table:** Displays rank, node remarks, protocol, direct TCP latency, jitter, real TTFB, and composite score.
-* **50 Direct DNS Table:** Categorized foreign and domestic resolvers showing raw UDP latency, poisoning flags, TCP 53 status, and DoH performance.
+* **Live Status Cards:** Shows active PassWall 2 node, active remote DoH, latest benchmark winner, proposed direct DNS, last check time, and approval mode badge (`Automatic` vs `Manual Approval`).
+* **`⚡ Run Benchmark Now`:** Triggers `pwsentinel start-bench` and streams real-time Phase 1/2 and DNS progress.
+* **`✅ Apply Recommendation`:** Triggers `pwsentinel start-apply` with live step-by-step logs through snapshot backup, UCI update, PassWall restart, and 25s health check.
+* **`⏪ Rollback Snapshot`:** Instantly restores `/var/run/pwsentinel/backup_passwall2.uci`.
+* **Top 5 Candidate Nodes Table:** Displays Rank, Remarks/ID, Protocol/Transport, Direct TCP Ping, Jitter, Real TTFB, Composite Score, and Status (`OK` / `TCP_ONLY` / `FAIL`).
+* **DNS Audit Tables (Foreign & Domestic Reference):** Highlights 🏆 `Best Remote DoH`, 🚀 `Best International TCP`, ⚡ `Best International UDP`, 🇮🇷 `Domestic (Reference Only)`, and 🚫 `Censored / Poisoned`.
 
 ---
 
-## 💻 CLI Commands (`pwsentinel`)
+## 💻 CLI Reference (`pwsentinel`)
 
 | Command | Description |
 | :--- | :--- |
-| `pwsentinel check` | Execute full isolated benchmark (Nodes + 50 DNS) and save report |
-| `pwsentinel status` | Print current active PassWall state and latest recommendations |
-| `pwsentinel apply` | Apply recommended node and DNS with armed rollback |
-| `pwsentinel rollback` | Revert PassWall 2 to previous safety snapshot |
-| `pwsentinel test-nodes` | Run isolated node benchmark only |
-| `pwsentinel test-dns` | Run isolated 50 DNS benchmark only |
-| `pwsentinel failsafe` | Trigger emergency connectivity verification |
+| `pwsentinel check [--auto\|--quiet]` | Run full benchmark (Nodes + 50 DNS), save JSON report & UCI state |
+| `pwsentinel test-nodes` | Benchmark PassWall 2 nodes only |
+| `pwsentinel test-dns` | Benchmark 50 DNS providers over direct WAN only |
+| `pwsentinel status` | Show current PassWall 2 state, DNS policy, and saved recommendations |
+| `pwsentinel apply` | Apply saved recommendations with UCI backup & 25s health check |
+| `pwsentinel rollback` | Restore `/var/run/pwsentinel/backup_passwall2.uci` and reload PassWall 2 |
+| `pwsentinel failsafe` | Execute one watchdog connectivity check cycle |
+| `pwsentinel start-bench` / `bench-status` | Detached background benchmark runner & PID status (`RUNNING`/`IDLE`) |
+| `pwsentinel start-apply` / `apply-status` | Detached background apply runner & PID status (`RUNNING`/`IDLE`) |
+| `pwsentinel version` | Print version string |
 
 ---
 
@@ -178,25 +183,37 @@ Access the dashboard in your browser at:
 
 ```uci
 config settings 'main'
-    option enabled '1'                     # Enable background scheduling daemon
-    option auto_apply '0'                  # 0: Manual review | 1: Automatic apply
-    option check_interval '6h'             # Periodic schedule: 1h, 2h, 6h, 12h, 1d, 1w
-    option max_nodes_to_test '5'           # Candidate nodes to test deeply via ephemeral port
-    option failsafe_enabled '1'            # Enable emergency anti-brick watchdog
-    option failsafe_loss_threshold '3'     # Consecutive failures before emergency bypass
-    option bypass_mark '255'               # Socket mark used to route direct WAN traffic
-    option direct_interface 'wan'          # Physical raw WAN interface
+    option enabled '1'                     # Enable cron scheduler & failsafe checks
+    option auto_apply '0'                  # 0: Manual approval | 1: Auto-apply winners
+    option check_interval '6h'             # Cron interval: 1h, 2h, 6h, 12h, 1d, 1w
+    option max_nodes_to_test '5'           # Top working candidate target (searches up to 6x)
+    option test_direct_dns '1'             # Enable direct WAN 50-DNS benchmark
+    option top_dns_count '50'              # Curated resolver list size
+    option direct_interface 'wan'          # Physical WAN interface for bindtodevice/--interface
+    option bypass_mark '255'               # Reserved firewall mark option
+    option failsafe_enabled '1'            # Enable anti-brick watchdog recovery
+    option failsafe_check_interval '2m'    # Failsafe interval metadata
+    option failsafe_loss_threshold '3'     # Consecutive failures before disabling PassWall 2
+    option use_domestic_as_primary '0'     # Keep 0 to block domestic DNS as primary
 ```
+
+---
+
+## 📚 Further Documentation
+
+* [**Architecture & Developer Reference (`docs/ARCHITECTURE.md`)**](docs/ARCHITECTURE.md) — Module internals, UBUS/RPCD ACL model, JSON schema, and async IPC flow.
+* [**Troubleshooting Guide (`docs/TROUBLESHOOTING.md`)**](docs/TROUBLESHOOTING.md) — Real-world fixes for `Permission denied`, `XHR request aborted`, empty tables, and Proton2025 theme caching.
+* [**Changelog (`CHANGELOG.md`)**](CHANGELOG.md) — Chronological engineering log of releases and fixes.
 
 ---
 
 ## 📄 License
 
-This project is licensed under the **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)** license.
+Licensed under **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)**.
 
-* **✅ Free to Use & Modify:** Personal, community, and educational use and modification are warmly welcomed.
-* **🚫 Strictly Non-Commercial:** Selling, licensing, or packaging this software or derivative works for commercial gain is strictly prohibited.
-* **🔗 Attribution Required:** Any redistribution or reuse must clearly cite the original creator (**Morteza Bahmani**) and link to this repository.
-* **🔄 ShareAlike:** Any modified derivative works must be distributed under the exact same CC BY-NC-SA 4.0 terms.
+* **Free to Use & Modify:** Personal, community, and educational usage/modification permitted.
+* **Non-Commercial Only:** Commercial sale, monetization, or paid bundling is strictly prohibited.
+* **Attribution Required:** Derivative works and code reuse must credit **Morteza Bahmani** and link to [`mortezabahmani/passwall-sentinel`](https://github.com/mortezabahmani/passwall-sentinel).
+* **ShareAlike:** Adaptations must be distributed under the same CC BY-NC-SA 4.0 license.
 
-See the full [LICENSE](LICENSE) file for complete legal terms.
+See [`LICENSE`](LICENSE) for the complete legal text.
