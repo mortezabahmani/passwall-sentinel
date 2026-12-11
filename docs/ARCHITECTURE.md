@@ -9,6 +9,10 @@ How the pieces fit together, what each module promises its callers, and where th
 | `files/usr/bin/pwsentinel` | `/usr/bin/pwsentinel` | CLI dispatcher; background job launchers (`start-*`/`*-status`) |
 | `files/usr/share/pwsentinel/main.lua` | `/usr/share/pwsentinel/main.lua` | Entry point: `check`, `apply`, `rollback`, `status`, `test-nodes`, `test-dns`, `health`, `failsafe` |
 | `files/usr/share/pwsentinel/json.lua` | `/usr/share/pwsentinel/json.lua` | The one JSON encoder (and atomic JSON writer) used by every module |
+| `files/usr/share/pwsentinel/state.lua` | `/usr/share/pwsentinel/state.lua` | Shared state paths, atomic text writes, state-dir creation |
+| `files/usr/share/pwsentinel/net.lua` | `/usr/share/pwsentinel/net.lua` | Shared TCP/curl probes and curl failure classification |
+| `files/usr/share/pwsentinel/defaults.lua` | `/usr/share/pwsentinel/defaults.lua` | Single source of truth for UCI defaults |
+| `files/usr/share/pwsentinel/config_migrate.lua` | `/usr/share/pwsentinel/config_migrate.lua` | Upgrade-time UCI merge (fill missing, prune dead options) |
 | `files/usr/share/pwsentinel/node_bench.lua` | `/usr/share/pwsentinel/node_bench.lua` | Two-phase node tester (WAN TCP/jitter, then ephemeral SOCKS5 TTFB) |
 | `files/usr/share/pwsentinel/dns_bench.lua` | `/usr/share/pwsentinel/dns_bench.lua` | 50-resolver WAN audit (UDP poison check, TCP 53, DoH timing) |
 | `files/usr/share/pwsentinel/dns_list.lua` | `/usr/share/pwsentinel/dns_list.lua` | 40 foreign + 10 Iranian resolver table |

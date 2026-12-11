@@ -4,3 +4,5 @@
 *~
 .DS_Store
 /var/run/
+passwall-sentinel-*.tar.gz
+passwall-sentinel-*.tar.gz.sha256

@@ -17,28 +17,22 @@
 
 local uci = require("uci").cursor()
 local json_mod = require("pwsentinel.json")
+local state = require("pwsentinel.state")
+local net = require("pwsentinel.net")
+local defaults = require("pwsentinel.defaults")
 
 local M = {}
 
-local STATE_DIR   = "/var/run/pwsentinel"
-local HEALTH_JSON = STATE_DIR .. "/health.json"
-local HISTORY     = STATE_DIR .. "/health_history.tsv"
-local STREAK_FILE = STATE_DIR .. "/health_streak"
-local QUARANTINE  = STATE_DIR .. "/health_quarantine"
-local LOCK_DIR    = STATE_DIR .. "/health.lock"
+local STATE_DIR   = state.STATE_DIR
+local HEALTH_JSON = state.HEALTH_JSON
+local HISTORY     = state.HEALTH_HISTORY
+local STREAK_FILE = state.HEALTH_STREAK
+local QUARANTINE  = state.HEALTH_QUARANTINE
+local LOCK_DIR    = state.HEALTH_LOCK_DIR
 
 local CONNECT_TIMEOUT = 4
 local MAX_TIME        = 6
 local QUARANTINE_TTL  = 1800   -- seconds a flaky target stays out of the sample
-
--- Endpoints chosen to be reachable through the tunnel from this region; a
--- target that is filtered regardless of node health would otherwise be
--- mistaken for a broken tunnel (quarantine handles the rest).
-local DEFAULT_TARGETS = {
-    "https://cp.cloudflare.com/generate_204",
-    "https://www.google.com/generate_204",
-    "https://connectivitycheck.gstatic.com/generate_204"
-}
 
 -- ---------------------------------------------------------------------------
 -- small helpers
@@ -49,28 +43,8 @@ local function sh_ok(cmd)
     return rc == 0 or rc == true
 end
 
-local function read_file(path)
-    local f = io.open(path, "r")
-    if not f then return nil end
-    local s = f:read("*a")
-    f:close()
-    return s
-end
-
-local function write_file(path, data)
-    -- Atomic replace: a reader (LuCI polling health.json) never sees a
-    -- half-written file.
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "w")
-    if not f then return false end
-    f:write(data)
-    f:close()
-    if os.rename(tmp, path) ~= true then
-        os.remove(tmp)
-        return false
-    end
-    return true
-end
+local read_file = state.read_file
+local write_file = state.write_text
 
 local function trim(s)
     -- note: the extra parentheses drop gsub's second return value (match count),
@@ -147,63 +121,17 @@ end
 -- probing
 -- ---------------------------------------------------------------------------
 
-local function classify(rc, code, conn_s, tls_s)
-    rc = tonumber(rc) or -1
-    if rc == 0 and code ~= "000" and code ~= "" then
-        return "OK"
-    end
-
-    local labels = {
-        ["6"]  = "DNS_FAIL",
-        ["7"]  = "CONNECT_REFUSED",
-        ["28"] = "TIMEOUT",
-        ["35"] = "TLS_FAIL",
-        ["52"] = "EMPTY_REPLY",
-        ["55"] = "SEND_FAIL",
-        ["56"] = "RESET"
-    }
-    local label = labels[tostring(rc)] or ("ERR_" .. tostring(rc))
-
-    -- A sub-100ms TCP connect followed by an immediate failure means the
-    -- connection was accepted locally (PassWall 2 redirect) and the outbound
-    -- dial died. That is the "first attempt fails" signature.
-    local conn = tonumber(conn_s) or 0
-    local tls = tonumber(tls_s) or 0
-    if tls == 0 and conn > 0 and conn < 0.1 then
-        label = label .. "_AT_PROXY"
-    end
-
-    return label
-end
-
 local function probe(url)
-    local cmd = string.format(
-        "out=$(curl -s -o /dev/null -m %d --connect-timeout %d " ..
-        "-w '%%{http_code}|%%{time_connect}|%%{time_appconnect}|%%{time_total}' '%s' 2>/dev/null); " ..
-        "rc=$?; echo \"$out|$rc\"",
-        MAX_TIME, CONNECT_TIMEOUT, url)
-
-    local f = io.popen(cmd)
-    local raw = f and f:read("*a") or ""
-    if f then f:close() end
-    raw = trim(raw:gsub("[\r\n]+", ""))
-
-    local p = split(raw, "|")
-    local code  = trim(p[1] or "")
-    local conn  = tonumber(p[2]) or 0
-    local tls   = tonumber(p[3]) or 0
-    local total = tonumber(p[4]) or 0
-    local rc    = tonumber(p[5]) or -1
-
+    local f = net.curl_fields(url, MAX_TIME, CONNECT_TIMEOUT)
     return {
         url = url,
-        code = code,
-        connect_ms = math.floor(conn * 1000 + 0.5),
-        tls_ms = math.floor(tls * 1000 + 0.5),
-        total_ms = math.floor(total * 1000 + 0.5),
-        rc = rc,
-        state = classify(rc, code, conn, tls),
-        ok = (rc == 0 and code ~= "000" and code ~= "")
+        code = f.code,
+        connect_ms = math.floor(f.connect * 1000 + 0.5),
+        tls_ms = math.floor(f.appconnect * 1000 + 0.5),
+        total_ms = math.floor(f.total * 1000 + 0.5),
+        rc = f.rc,
+        state = net.classify_curl(f.rc, f.code, f.connect, f.appconnect),
+        ok = (f.rc == 0 and f.code ~= "000" and f.code ~= "")
     }
 end
 
@@ -450,13 +378,13 @@ end
 function M.run(opts)
     opts = opts or {}
 
-    local probe_count = clamp_int(uci:get("pwsentinel", "main", "health_probe_count"), 2, 12, 6)
-    local min_ok      = clamp_int(uci:get("pwsentinel", "main", "health_min_success_pct"), 50, 100, 80)
-    local deg_ok      = clamp_int(uci:get("pwsentinel", "main", "health_degrade_pct"), 1, 99, 50)
+    local probe_count = clamp_int(uci:get("pwsentinel", "main", "health_probe_count"), 2, 12, defaults.health_probe_count)
+    local min_ok      = clamp_int(uci:get("pwsentinel", "main", "health_min_success_pct"), 50, 100, defaults.health_min_success_pct)
+    local deg_ok      = clamp_int(uci:get("pwsentinel", "main", "health_degrade_pct"), 1, 99, defaults.health_degrade_pct)
     if deg_ok >= min_ok then deg_ok = min_ok - 1 end
-    local hist_max    = clamp_int(uci:get("pwsentinel", "main", "health_history_size"), 24, 10000, 720)
+    local hist_max    = clamp_int(uci:get("pwsentinel", "main", "health_history_size"), 24, 10000, defaults.health_history_size)
 
-    local targets_raw = uci:get("pwsentinel", "main", "health_targets")
+    local targets_raw = uci:get("pwsentinel", "main", "health_targets") or defaults.health_targets
     local targets = {}
     if targets_raw and trim(targets_raw) ~= "" then
         for _, t in ipairs(split(targets_raw, ",")) do
@@ -464,7 +392,12 @@ function M.run(opts)
             if valid_target(t) then targets[#targets + 1] = t end
         end
     end
-    if #targets == 0 then targets = DEFAULT_TARGETS end
+    if #targets == 0 then
+        for _, t in ipairs(split(defaults.health_targets, ",")) do
+            t = trim(t)
+            if valid_target(t) then targets[#targets + 1] = t end
+        end
+    end
 
     local locked, why = acquire_lock()
     if not locked then
@@ -551,12 +484,12 @@ function M.run(opts)
 
     -- Optional automatic failover: explicit request and explicit config gate.
     local auto_ok = (uci:get("pwsentinel", "main", "health_auto_failover") or "0") == "1"
-    local confirm = clamp_int(uci:get("pwsentinel", "main", "health_confirm_cycles"), 1, 10, 2)
+    local confirm = clamp_int(uci:get("pwsentinel", "main", "health_confirm_cycles"), 1, 10, defaults.health_confirm_cycles)
     local did_failover = false
 
     -- Cooldown after a failed failover, so a genuinely dead upstream cannot make
     -- the watchdog restart PassWall 2 every cycle.
-    local cooldown_file = STATE_DIR .. "/health_cooldown"
+    local cooldown_file = state.HEALTH_COOLDOWN
     local cooldown_until = tonumber(trim(read_file(cooldown_file) or "0")) or 0
 
     if opts.failover and auto_ok and (verdict == "BROKEN" or verdict == "DEGRADED")

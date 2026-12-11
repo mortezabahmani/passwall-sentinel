@@ -9,6 +9,8 @@
 
 local M = {}
 
+local state = require("pwsentinel.state")
+
 local escapes = {
     ['"'] = '\\"',
     ['\\'] = '\\\\',
@@ -74,17 +76,7 @@ end
 -- Write a value as JSON without a reader ever seeing a half-written file:
 -- write to a sibling temp file, then rename over the target.
 function M.write_file(path, val)
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "w")
-    if not f then return false end
-    f:write(M.encode(val))
-    f:write("\n")
-    f:close()
-    if os.rename(tmp, path) ~= true then
-        os.remove(tmp)
-        return false
-    end
-    return true
+    return state.write_text(path, M.encode(val) .. "\n")
 end
 
 return M

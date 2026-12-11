@@ -9,6 +9,10 @@
 | `files/usr/bin/pwsentinel` | `/usr/bin/pwsentinel` | dispatch CLI؛ لانچر جاب‌های پس‌زمینه (`start-*`/`*-status`) |
 | `files/usr/share/pwsentinel/main.lua` | `/usr/share/pwsentinel/main.lua` | نقطهٔ ورود: `check`، `apply`، `rollback`، `status`، `test-nodes`، `test-dns`، `health`، `failsafe` |
 | `files/usr/share/pwsentinel/json.lua` | `/usr/share/pwsentinel/json.lua` | تنها encoder نسخهٔ JSON (و نویسندهٔ اتمیک JSON) برای همهٔ ماژول‌ها |
+| `files/usr/share/pwsentinel/state.lua` | `/usr/share/pwsentinel/state.lua` | مسیرهای مشترک وضعیت، نوشتن اتمیک متن، ساخت پوشهٔ وضعیت |
+| `files/usr/share/pwsentinel/net.lua` | `/usr/share/pwsentinel/net.lua` | پروب‌های مشترک TCP/curl و دسته‌بندی خطاهای curl |
+| `files/usr/share/pwsentinel/defaults.lua` | `/usr/share/pwsentinel/defaults.lua` | تنها منبع حقیقت پیش‌فرض‌های UCI |
+| `files/usr/share/pwsentinel/config_migrate.lua` | `/usr/share/pwsentinel/config_migrate.lua` | ادغام UCI هنگام آپگرید (پرکردن غایب‌ها، حذف آپشن‌های مرده) |
 | `files/usr/share/pwsentinel/node_bench.lua` | `/usr/share/pwsentinel/node_bench.lua` | تستر دوفازی نود (TCP/jitter روی WAN، بعد TTFB با SOCKS5 موقت) |
 | `files/usr/share/pwsentinel/dns_bench.lua` | `/usr/share/pwsentinel/dns_bench.lua` | ممیزی WAN پنجاه ریزالور (چک poison روی UDP، ‏TCP 53، زمان‌سنجی DoH) |
 | `files/usr/share/pwsentinel/dns_list.lua` | `/usr/share/pwsentinel/dns_list.lua` | جدول ۴۰ خارجی + ۱۰ ایرانی |

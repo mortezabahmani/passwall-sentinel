@@ -4,6 +4,22 @@ All notable engineering changes, bug fixes, and architectural improvements to **
 
 ---
 
+## [1.0.0] — 2026-12-11 (Refactor: shared modules, hardened installer, tests & CI)
+
+Structural release. First tagged release; supersedes today's 1.1.x development builds. No intended behaviour change beyond the fixes in 1.1.1/1.1.2, which are included. License unchanged (CC BY-NC-SA 4.0).
+
+### Changed
+- **Shared modules:** `state.lua` (paths, atomic writes), `net.lua` (TCP/curl probes and failure classification, previously copied in three modules), `defaults.lua` (single source of truth for UCI defaults, with `scripts/check.sh` verifying shipped UCI, LuCI form defaults and `failsafe.sh` fallbacks still agree), `config_migrate.lua` (upgrade-time UCI merge/prune, unit-tested with a fake cursor).
+- **CLI:** the four background job launchers are one generic `start_job`/`job_status` pair (same pid files, log names and completion markers). `main.lua` actions are now a dispatch table over small functions instead of one if/elseif chain.
+- **LuCI:** one `runBackgroundJob` helper replaces four copy-pasted modal/polling blocks. Apply success is now detected by `Verification SUCCESS!` specifically — the old `SUCCESS` substring also matched `Rollback SUCCESS!` and reported a rolled-back apply as successful.
+- **Installer:** preflight syntax-checks every Lua/shell file before copying anything; backs up the existing UCI config to `/etc/pwsentinel/config-backup-<ts>.uci` before merging; fills missing options from `defaults.lua` and prunes dead ones; smoke-tests `pwsentinel version` on real systems; supports `PWS_INSTALL_ROOT` staging roots for CI (skips service/UCI steps there); version is read from the shipped `VERSION` file instead of a hardcoded string.
+
+### Added
+- `scripts/check.sh` (shell/Lua/JS syntax, Lua unit tests, ACL parse, defaults consistency), unit tests for `json.lua`, `net.lua` and `config_migrate.lua`, and `scripts/release.sh`, which builds the tagged release tarball + sha256 and publishes the GitHub Release locally (no GitHub Actions / billing involved). The installer can also be dry-run into a staging root (`PWS_INSTALL_ROOT`) for testing.
+- `CONTRIBUTING.md` (including the rule that tests must never restart PassWall 2 through the connection you are using) and `SECURITY.md` (private reporting, what to redact).
+
+---
+
 ## [1.1.2] — 2026-12-11 (Deep-test wait fix & Phase-2 ordering)
 
 Regression in 1.1.1, caught by the first real benchmark after it: every deep test failed and the log filled with `sleep: invalid number '0.2'`. BusyBox `sleep` on this platform rejects fractional seconds, so the new listener-wait loop spun through all 15 probes in milliseconds and `curl` hit a port that was not listening yet (instant `ECONNREFUSED`, no 3 s connect wait on localhost). The wait now polls with whole-second sleeps (probe → `sleep 1` → probe, ~3 s max).

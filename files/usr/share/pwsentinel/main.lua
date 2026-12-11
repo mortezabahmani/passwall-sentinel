@@ -4,17 +4,19 @@ package.path = package.path .. ";/usr/share/?.lua;/usr/share/pwsentinel/?.lua"
 
 local uci = require("uci").cursor()
 local json_mod = require("pwsentinel.json")
+local state = require("pwsentinel.state")
+local defaults = require("pwsentinel.defaults")
 local node_bench = require("pwsentinel.node_bench")
 local dns_bench = require("pwsentinel.dns_bench")
 local apply_mod = require("pwsentinel.apply")
 
 local action = arg[1] or "check"
 
-local STATE_DIR = "/var/run/pwsentinel"
-local BENCHMARK_JSON = STATE_DIR .. "/latest_benchmark.json"
+local STATE_DIR = state.STATE_DIR
+local BENCHMARK_JSON = state.BENCHMARK_JSON
 
 local function ensure_state_dir()
-    os.execute(string.format("mkdir -p %s", STATE_DIR))
+    state.ensure_dir()
 end
 
 local function clamp_int(v, lo, hi, fallback)
@@ -37,11 +39,11 @@ local function verified_direct_dns(entry)
 end
 
 
-if action == "check" then
+local function do_check()
     ensure_state_dir()
     local auto_apply = uci:get("pwsentinel", "main", "auto_apply") or "0"
-    local max_candidates = clamp_int(uci:get("pwsentinel", "main", "max_nodes_to_test"), 1, 20, 5)
-    local iface = uci:get("pwsentinel", "main", "direct_interface") or "wan"
+    local max_candidates = clamp_int(uci:get("pwsentinel", "main", "max_nodes_to_test"), 1, 20, defaults.max_nodes_to_test)
+    local iface = uci:get("pwsentinel", "main", "direct_interface") or defaults.direct_interface
     local use_dom = uci:get("pwsentinel", "main", "use_domestic_as_primary") or "0"
 
     local force_auto, quiet = false, false
@@ -167,7 +169,9 @@ if action == "check" then
 
     if not apply_ok then os.exit(1) end
 
-elseif action == "status" then
+end
+
+local function do_status()
     local current_node = uci:get("passwall2", "rulenode", "default_node") or "None"
     local current_node_name = "Unknown"
     if current_node ~= "None" then
@@ -194,7 +198,9 @@ elseif action == "status" then
     print(string.format("Latest Proposed DoH:    %s", best_doh))
     print(string.format("Latest Proposed Direct: %s", best_direct))
 
-elseif action == "apply" then
+end
+
+local function do_apply()
     local node_id = uci:get("pwsentinel", "main", "best_node_id")
     local doh_url = uci:get("pwsentinel", "main", "best_doh_url")
     local doh_ip = uci:get("pwsentinel", "main", "best_doh_ip")
@@ -221,10 +227,14 @@ elseif action == "apply" then
         print(string.format("Post-apply quality: %d%% (%s)", hres.rate or 0, hres.verdict or "?"))
     end
 
-elseif action == "failsafe" then
+end
+
+local function do_failsafe()
     os.execute("/usr/share/pwsentinel/failsafe.sh")
 
-elseif action == "rollback" then
+end
+
+local function do_rollback()
     local ok = apply_mod.restore_backup()
     if ok then
         print("Successfully rolled back PassWall 2 to previous snapshot.")
@@ -233,21 +243,27 @@ elseif action == "rollback" then
         os.exit(1)
     end
 
-elseif action == "test-nodes" then
-    local iface = uci:get("pwsentinel", "main", "direct_interface") or "wan"
-    local max_candidates = clamp_int(uci:get("pwsentinel", "main", "max_nodes_to_test"), 1, 20, 5)
+end
+
+local function do_test_nodes()
+    local iface = uci:get("pwsentinel", "main", "direct_interface") or defaults.direct_interface
+    local max_candidates = clamp_int(uci:get("pwsentinel", "main", "max_nodes_to_test"), 1, 20, defaults.max_nodes_to_test)
     local res, err = node_bench.run({ iface = iface, max_candidates = max_candidates })
     if not res then
         print("Node benchmark error: " .. tostring(err))
         os.exit(1)
     end
 
-elseif action == "test-dns" then
+end
+
+local function do_test_dns()
     local use_dom = uci:get("pwsentinel", "main", "use_domestic_as_primary") or "0"
-    local iface = uci:get("pwsentinel", "main", "direct_interface") or "wan"
+    local iface = uci:get("pwsentinel", "main", "direct_interface") or defaults.direct_interface
     dns_bench.run({ iface = iface, allow_domestic_as_primary = (use_dom == "1") })
 
-elseif action == "health" then
+end
+
+local function do_health()
     -- Active quality sampling of the live tunnel (read-only unless --failover).
     local hopts = { json = false, quiet = false, failover = false }
     for i = 2, #arg do
@@ -265,6 +281,22 @@ elseif action == "health" then
     if res.skipped then os.exit(75) end
     os.exit(res.code or 0)
 
+end
+
+local actions = {
+    check = do_check,
+    status = do_status,
+    apply = do_apply,
+    rollback = do_rollback,
+    failsafe = do_failsafe,
+    ["test-nodes"] = do_test_nodes,
+    ["test-dns"] = do_test_dns,
+    health = do_health
+}
+
+local fn = actions[action]
+if fn then
+    fn()
 else
     io.stderr:write("Unknown action: " .. tostring(action) .. " (try: pwsentinel version)\n")
     os.exit(1)

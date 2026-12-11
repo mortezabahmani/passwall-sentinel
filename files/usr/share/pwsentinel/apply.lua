@@ -1,14 +1,15 @@
 local uci = require("uci").cursor()
+local state = require("pwsentinel.state")
 
 local M = {}
 
-local STATE_DIR = "/var/run/pwsentinel"
+local STATE_DIR = state.STATE_DIR
 -- The snapshot must survive a reboot: /var/run is tmpfs, so a backup kept
 -- there is gone exactly when rollback is most likely to be needed.
-local BACKUP_DIR  = "/etc/pwsentinel"
-local BACKUP_FILE = BACKUP_DIR .. "/backup_passwall2.uci"
-local BACKUP_PREV = BACKUP_DIR .. "/backup_passwall2.prev.uci"
-local LEGACY_BACKUP = STATE_DIR .. "/backup_passwall2.uci"
+local BACKUP_DIR  = state.BACKUP_DIR
+local BACKUP_FILE = state.BACKUP_FILE
+local BACKUP_PREV = state.BACKUP_PREV
+local LEGACY_BACKUP = state.LEGACY_BACKUP
 
 local function sh_ok(cmd)
     local rc = os.execute(cmd)

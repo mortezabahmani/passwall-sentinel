@@ -1,5 +1,6 @@
 local nixio = require("nixio")
 local dns_list = require("pwsentinel.dns_list")
+local net = require("pwsentinel.net")
 
 local M = {}
 
@@ -38,25 +39,9 @@ local function test_udp_direct(ip, iface)
 end
 
 local function test_tcp_direct(ip, iface)
-    local s = nixio.socket("inet", "stream")
-    if not s then return nil, "SOCK_ERR" end
-    if iface then pcall(function() s:setopt("socket", "bindtodevice", iface) end) end
-    s:setblocking(false)
-
-    local t0, u0 = nixio.gettimeofday()
-    s:connect(ip, 53)
-    local fds = { { fd = s, events = nixio.poll_flags("out") } }
-    local poll_res = nixio.poll(fds, 800)
-    local err = s:getopt("socket", "error")
-    local t1, u1 = nixio.gettimeofday()
-    s:close()
-
-    if poll_res and poll_res > 0 and (err == 0 or err == nil) then
-        local dt = ((t1 - t0) * 1000) + ((u1 - u0) / 1000)
-        return dt, "OK"
-    else
-        return nil, "FAIL"
-    end
+    local dt = net.probe_tcp_once(ip, 53, iface, 800)
+    if dt then return dt, "OK" end
+    return nil, "FAIL"
 end
 
 local function test_doh_direct(doh_url, iface)

@@ -1,28 +1,10 @@
 local nixio = require("nixio")
 local uci = require("uci").cursor()
+local net = require("pwsentinel.net")
 
 local M = {}
 
-local function probe_tcp_once(host, port, iface, timeout_ms)
-    timeout_ms = timeout_ms or 1500
-    local s = nixio.socket("inet", "stream")
-    if not s then return nil end
-    if iface then pcall(function() s:setopt("socket", "bindtodevice", iface) end) end
-    s:setblocking(false)
-
-    local t0, u0 = nixio.gettimeofday()
-    s:connect(host, tonumber(port) or 443)
-    local fds = { { fd = s, events = nixio.poll_flags("out") } }
-    local poll_res = nixio.poll(fds, timeout_ms)
-    local err = s:getopt("socket", "error")
-    local t1, u1 = nixio.gettimeofday()
-    s:close()
-
-    if poll_res and poll_res > 0 and (err == 0 or err == nil) then
-        return ((t1 - t0) * 1000) + ((u1 - u0) / 1000)
-    end
-    return nil
-end
+local probe_tcp_once = net.probe_tcp_once
 
 local function test_tcp_and_jitter(host, port, iface)
     local rtt1 = probe_tcp_once(host, port, iface, 1500)

@@ -2,10 +2,12 @@
 # passwall-sentinel - Main CLI Orchestrator
 
 SHARE_DIR="/usr/share/pwsentinel"
+STATE_DIR="/var/run/pwsentinel"
 
 show_help() {
     cat << EOF
-passwall-sentinel - Intelligent Failsafe & Optimizer for PassWall 2 / OpenWrt
+passwall-sentinel - Benchmarks PassWall 2 nodes/DNS, measures the active
+tunnel, and applies changes only behind a snapshot with rollback.
 Usage: pwsentinel <command> [options]
 
 Commands:
@@ -20,128 +22,79 @@ Commands:
     version         Show version information
 
 Options:
-    --auto          Force auto-apply regardless of UCI config
-    --quiet         Minimal output (ideal for cron jobs)
+    --auto          Force auto-apply regardless of UCI config (check)
+    --quiet         Less output (health: silent; check: no per-item tables)
     --json          Machine-readable output (health only)
     --failover      Allow health to switch node if quality stays low (requires
                     pwsentinel.main.health_auto_failover=1)
 EOF
 }
 
+job_status() {
+    PID_FILE="${STATE_DIR}/$1.pid"
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+        echo "RUNNING"
+    else
+        echo "IDLE"
+    fi
+}
+
+# start_job <jobname> <marker> <lua args...>
+# Launches the job detached with closed descriptors (so rpcd does not wait on
+# its pipes), streams to <jobname>.log, records <jobname>.pid for LuCI
+# polling, and appends the completion marker the UI watches for.
+start_job() {
+    job_name="$1"
+    marker="$2"
+    shift 2
+    mkdir -p "$STATE_DIR"
+    LOG_FILE="${STATE_DIR}/${job_name}.log"
+    PID_FILE="${STATE_DIR}/${job_name}.pid"
+    if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+        echo "ALREADY_RUNNING"
+        exit 0
+    fi
+    echo "=== ${job_name} initiated: $(date) ===" > "$LOG_FILE"
+    (
+        lua /usr/share/pwsentinel/main.lua "$@" >> "$LOG_FILE" 2>&1
+        echo "" >> "$LOG_FILE"
+        echo "=== ${marker} ===" >> "$LOG_FILE"
+        rm -f "$PID_FILE"
+    ) </dev/null >/dev/null 2>&1 &
+    echo $! > "$PID_FILE"
+    echo "OK"
+}
+
 case "$1" in
     start-bench)
         shift
-        STATE_DIR="/var/run/pwsentinel"
-        mkdir -p "$STATE_DIR"
-        LOG_FILE="${STATE_DIR}/benchmark.log"
-        PID_FILE="${STATE_DIR}/benchmark.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "ALREADY_RUNNING"
-            exit 0
-        fi
-        echo "=== Benchmark Initiated: $(date) ===" > "$LOG_FILE"
-        (
-            lua /usr/share/pwsentinel/main.lua check "$@" >> "$LOG_FILE" 2>&1
-            echo "" >> "$LOG_FILE"
-            echo "=== __BENCHMARK_COMPLETE__ ===" >> "$LOG_FILE"
-            rm -f "$PID_FILE"
-        ) </dev/null >/dev/null 2>&1 &
-        echo $! > "$PID_FILE"
-        echo "OK"
+        start_job benchmark __BENCHMARK_COMPLETE__ check "$@"
         ;;
     bench-status)
-        PID_FILE="/var/run/pwsentinel/benchmark.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "RUNNING"
-        else
-            echo "IDLE"
-        fi
+        job_status benchmark
         ;;
     start-apply)
-        STATE_DIR="/var/run/pwsentinel"
-        mkdir -p "$STATE_DIR"
-        LOG_FILE="${STATE_DIR}/apply.log"
-        PID_FILE="${STATE_DIR}/apply.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "ALREADY_RUNNING"
-            exit 0
-        fi
-        echo "=== Applying Recommendations: $(date) ===" > "$LOG_FILE"
-        (
-            lua /usr/share/pwsentinel/main.lua apply >> "$LOG_FILE" 2>&1
-            echo "" >> "$LOG_FILE"
-            echo "=== __APPLY_COMPLETE__ ===" >> "$LOG_FILE"
-            rm -f "$PID_FILE"
-        ) </dev/null >/dev/null 2>&1 &
-        echo $! > "$PID_FILE"
-        echo "OK"
+        start_job apply __APPLY_COMPLETE__ apply
         ;;
     apply-status)
-        PID_FILE="/var/run/pwsentinel/apply.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "RUNNING"
-        else
-            echo "IDLE"
-        fi
+        job_status apply
+        ;;
+    start-health)
+        shift
+        start_job health __HEALTH_COMPLETE__ health "$@"
+        ;;
+    health-status)
+        job_status health
         ;;
     start-rollback)
-        STATE_DIR="/var/run/pwsentinel"
-        mkdir -p "$STATE_DIR"
-        LOG_FILE="${STATE_DIR}/rollback.log"
-        PID_FILE="${STATE_DIR}/rollback.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "ALREADY_RUNNING"
-            exit 0
-        fi
-        echo "=== Rollback Initiated: $(date) ===" > "$LOG_FILE"
-        (
-            lua /usr/share/pwsentinel/main.lua rollback >> "$LOG_FILE" 2>&1
-            echo "" >> "$LOG_FILE"
-            echo "=== __ROLLBACK_COMPLETE__ ===" >> "$LOG_FILE"
-            rm -f "$PID_FILE"
-        ) </dev/null >/dev/null 2>&1 &
-        echo $! > "$PID_FILE"
-        echo "OK"
+        start_job rollback __ROLLBACK_COMPLETE__ rollback
         ;;
     rollback-status)
-        PID_FILE="/var/run/pwsentinel/rollback.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "RUNNING"
-        else
-            echo "IDLE"
-        fi
+        job_status rollback
         ;;
     health)
         shift
         lua /usr/share/pwsentinel/main.lua health "$@"
-        ;;
-    start-health)
-        shift
-        STATE_DIR="/var/run/pwsentinel"
-        mkdir -p "$STATE_DIR"
-        LOG_FILE="${STATE_DIR}/health.log"
-        PID_FILE="${STATE_DIR}/health.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "ALREADY_RUNNING"
-            exit 0
-        fi
-        echo "=== Health Sample Initiated: $(date) ===" > "$LOG_FILE"
-        (
-            lua /usr/share/pwsentinel/main.lua health "$@" >> "$LOG_FILE" 2>&1
-            echo "" >> "$LOG_FILE"
-            echo "=== __HEALTH_COMPLETE__ ===" >> "$LOG_FILE"
-            rm -f "$PID_FILE"
-        ) </dev/null >/dev/null 2>&1 &
-        echo $! > "$PID_FILE"
-        echo "OK"
-        ;;
-    health-status)
-        PID_FILE="/var/run/pwsentinel/health.pid"
-        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
-            echo "RUNNING"
-        else
-            echo "IDLE"
-        fi
         ;;
     check|test-nodes|test-dns|status|apply|rollback)
         cmd="$1"
@@ -152,7 +105,8 @@ case "$1" in
         /bin/sh "${SHARE_DIR}/failsafe.sh"
         ;;
     version)
-        echo "passwall-sentinel v1.1.2 (OpenWrt/APK/OPKG compatible)"
+        v=$(cat "${SHARE_DIR}/VERSION" 2>/dev/null || echo "dev")
+        echo "passwall-sentinel v${v} (OpenWrt/APK/OPKG compatible)"
         ;;
     *)
         show_help >&2
