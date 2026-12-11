@@ -92,7 +92,7 @@ $$\text{Score} = (\text{TTFB} \times 0.5) + (\text{TCP Ping} \times 0.3) + (\tex
 
 ### ۵. اعمال ایمن با رول‌بک خودکار و دیده‌بان ضد بریک
 * **اعمال ایمن (`apply.lua`):** از `/etc/config/passwall2` نسخه پشتیبان در `/var/run/pwsentinel/backup_passwall2.uci` می‌گیرد، نود و DoH برنده را ست می‌کند، `/etc/init.d/passwall2 restart` را اجرا کرده و بعد از ۴ ثانیه مکث، نتیجه را با یک تست **نرخ‌محور** (۲ از ۳ پروب HTTPS) تأیید می‌کند. fallback به HTTP ساده به‌عمد حذف شده چون مسیر TLS شکسته را پنهان می‌کرد. در صورت شکست، اسنپ‌شات قبلی خودکار برمی‌گردد.
-* **سنجش کیفیت مسیر فعال (`health.lua`):** نرخ موفقیت **اتصال‌های جدید** از داخل تونل فعال را اندازه می‌گیرد (پیش‌فرض ۴ پروب HTTPS) و هر خطا را دسته‌بندی می‌کند (`RESET`، `TLS_FAIL`، `TIMEOUT`، `DNS_FAIL` و `_AT_PROXY` وقتی اتصال TCP زیر ۱۰۰ms لوکال پذیرفته شده). تاریخچه لغزان در `/var/run/pwsentinel/health_history.tsv` نگه داشته می‌شود و حکم نهایی `HEALTHY` (≥۸۵٪)، `DEGRADED` (≥۵۰٪)، `BROKEN` یا `LINK_DOWN` (خرابی خود لینک WAN) است.
+* **سنجش کیفیت مسیر فعال (`health.lua`):** نرخ موفقیت **اتصال‌های جدید** از داخل تونل فعال را اندازه می‌گیرد (پیش‌فرض ۴ پروب HTTPS) و هر خطا را دسته‌بندی می‌کند (`RESET`، `TLS_FAIL`، `TIMEOUT`، `DNS_FAIL` و `_AT_PROXY` وقتی اتصال TCP زیر ۱۰۰ms لوکال پذیرفته شده). تاریخچه لغزان در `/var/run/pwsentinel/health_history.tsv` نگه داشته می‌شود و حکم نهایی `HEALTHY` (≥۸۰٪)، `DEGRADED` (≥۵۰٪)، `BROKEN` یا `LINK_DOWN` (خرابی خود لینک WAN) است.
 * **دیده‌بان نرخ‌محور (`failsafe.sh`):** با بازه `failsafe_check_interval` (پیش‌فرض ۲ دقیقه) اجرا می‌شود و فقط بر اساس نرخ تأییدشده تصمیم می‌گیرد (`health_confirm_cycles`، پیش‌فرض ۲): ابتدا failover محافظت‌شده (فقط با `health_auto_failover='1'`، همراه با نمونه‌گیری مجدد و رول‌بک)، و در آخرین مرحله و تنها با اجازه صریح (`failsafe_emergency_disable='1'`) یک bypass **موقت** که همیشه بعد از `failsafe_recover_after` دقیقه PassWall 2 را دوباره روشن می‌کند. قطعی LTE به‌عنوان `LINK_DOWN` گزارش می‌شود و هرگز باعث تغییر نود نمی‌شود.
 
 ---
@@ -190,8 +190,8 @@ config settings 'main'
     option failsafe_loss_threshold '3'     # تعداد سیکل‌های کم‌کیفیت تأییدشده پیش از bypass اختیاری
     option failsafe_emergency_disable '0'  # خاموش: بدون اجازه شما PassWall 2 غیرفعال نمی‌شود
     option failsafe_recover_after '15'     # دقیقه‌های بازگشت خودکار پس از bypass
-    option health_probe_count '4'          # تعداد پروب HTTPS در هر سیکل از تونل فعال
-    option health_min_success_pct '85'     # نرخ مساوی یا بالاتر = HEALTHY
+    option health_probe_count '6'          # تعداد پروب HTTPS در هر سیکل از تونل فعال
+    option health_min_success_pct '80'     # نرخ مساوی یا بالاتر = HEALTHY
     option health_degrade_pct '50'         # نرخ مساوی یا بالاتر = DEGRADED، پایین‌تر = BROKEN
     option health_confirm_cycles '2'       # هیسترزیس: تعداد سیکل پیش از هر اقدام
     option health_history_size '720'       # طول تاریخچه لغزان

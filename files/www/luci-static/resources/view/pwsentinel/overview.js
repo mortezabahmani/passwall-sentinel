@@ -63,6 +63,11 @@ return view.extend({
 			for (var ek in errs) { err_txt.push(ek + ' ×' + errs[ek]); }
 
 			var link = health_data.link || {};
+			var hnode = health_data.node || {};
+			var curn = uci.get('passwall2', 'rulenode', 'default_node') || 'None';
+			var stale = hnode.id && curn && hnode.id !== curn;
+			var node_line = _('sampled on ') + (hnode.name || hnode.id || '?') +
+				(stale ? ' — ⚠ ' + _('not the active node') + ' (' + curn + '), ' + _('re-run Health Check') : '');
 
 			quality_html =
 				'<div style="background:#fff; border:2px solid ' + vcolor + '; border-radius:8px; padding:14px 16px; margin-bottom:16px;">' +
@@ -72,7 +77,8 @@ return view.extend({
 						'<div>' +
 							'<div style="font-weight:bold; color:' + vcolor + '; font-size:0.95em;">' + hv + '</div>' +
 							'<small style="color:#6c757d;">' + (health_data.success || 0) + '/' + (health_data.probe_count || 0) +
-								' probes ok · streak ' + (health_data.consecutive_failures || 0) + ' · ' + (health_data.timestamp || '') + '</small>' +
+								' probes ok · streak ' + (health_data.consecutive_failures || 0) + ' · ' + (health_data.timestamp || '') + '</small><br>' +
+							'<small style="color:' + (stale ? '#dc3545' : '#adb5bd') + ';">' + node_line + '</small>' +
 						'</div>' +
 						'<div style="margin-left:auto; text-align:right;">' +
 							'<small style="color:#6c757d;">Link: WAN ' + (link.wan_up ? 'up' : 'down') +
@@ -415,12 +421,12 @@ return view.extend({
 		o = s.taboption('quality', form.Value, 'health_probe_count', _('Probes per Cycle'),
 			_('HTTPS probes through the ACTIVE tunnel each cycle. Four probes already detect a 33% failure rate with high confidence.'));
 		o.datatype = 'range(2,12)';
-		o.default = '4';
+		o.default = '6';
 
 		o = s.taboption('quality', form.Value, 'health_min_success_pct', _('Healthy Threshold (%)'),
 			_('Success rate at or above this value is reported as HEALTHY.'));
 		o.datatype = 'range(50,100)';
-		o.default = '85';
+		o.default = '80';
 
 		o = s.taboption('quality', form.Value, 'health_degrade_pct', _('Degraded Threshold (%)'),
 			_('Below the healthy threshold but at or above this value is DEGRADED; below it is BROKEN.'));

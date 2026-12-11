@@ -195,6 +195,14 @@ elseif action == "apply" then
     local ok, msg = apply_mod.apply(node_id, doh_url, doh_ip, direct_ip)
     if not ok then os.exit(1) end
 
+    -- Refresh the quality card immediately: otherwise the dashboard keeps
+    -- showing the pre-apply sample of the previous node.
+    local health = require("pwsentinel.health")
+    local hres = health.run({ quiet = true })
+    if hres and hres.payload then
+        print(string.format("Post-apply quality: %d%% (%s)", hres.rate or 0, hres.verdict or "?"))
+    end
+
 elseif action == "failsafe" then
     os.execute("/usr/share/pwsentinel/failsafe.sh")
 

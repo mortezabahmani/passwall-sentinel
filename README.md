@@ -92,7 +92,7 @@ Audits 40 international resolvers and 10 Iranian anti-sanction resolvers across 
 
 ### 5. Safe Apply, Armed Rollback & Anti-Brick Failsafe
 * **Safe Apply (`apply.lua`):** Snapshots `/etc/config/passwall2` to `/var/run/pwsentinel/backup_passwall2.uci`, updates `passwall2.rulenode.default_node` and `passwall2.@global[0].remote_dns_doh`, runs `/etc/init.d/passwall2 restart`, waits 4 seconds, and verifies the result with a **rate-based** check (2 of 3 HTTPS probes must succeed within 25 s). A plain-HTTP fallback is deliberately **not** used, because it hides a broken TLS path. On failure it restores the UCI snapshot and reloads PassWall 2.
-* **Quality Sampler (`health.lua`):** Measures the success rate of new connections through the **active** tunnel (default 4 HTTPS probes) instead of a single request, classifies failures (`RESET`, `TLS_FAIL`, `TIMEOUT`, `DNS_FAIL`, plus `_AT_PROXY` when the connection was accepted locally in under 100 ms) and keeps a sliding history. Verdicts: `HEALTHY` (≥85%), `DEGRADED` (≥50%), `BROKEN`, or `LINK_DOWN` when the WAN/gateway itself is down.
+* **Quality Sampler (`health.lua`):** Measures the success rate of new connections through the **active** tunnel (default 4 HTTPS probes) instead of a single request, classifies failures (`RESET`, `TLS_FAIL`, `TIMEOUT`, `DNS_FAIL`, plus `_AT_PROXY` when the connection was accepted locally in under 100 ms) and keeps a sliding history. Verdicts: `HEALTHY` (≥80%), `DEGRADED` (≥50%), `BROKEN`, or `LINK_DOWN` when the WAN/gateway itself is down.
 * **Rate-Based Watchdog (`failsafe.sh`):** Runs per `failsafe_check_interval` (default 2 minutes) when `enabled='1'` and `failsafe_enabled='1'`. It acts only on a confirmed low success-rate (`health_confirm_cycles`, default 2): first a guarded failover when `health_auto_failover='1'` (re-sampled and rolled back if the new node is still bad), and only as an opt-in last resort (`failsafe_emergency_disable='1'`) a **temporary** bypass that always re-enables PassWall 2 after `failsafe_recover_after` minutes. A dead LTE link is reported as `LINK_DOWN` and never triggers a node change.
 
 ### 6. Sliding-Window Truth vs. Single-Shot Checks
@@ -202,8 +202,8 @@ config settings 'main'
     option failsafe_loss_threshold '3'     # Confirmed low-quality cycles before an opt-in bypass
     option failsafe_emergency_disable '0'  # OFF: never bypass PassWall 2 unless you opt in
     option failsafe_recover_after '15'     # Minutes before a bypass is automatically reverted
-    option health_probe_count '4'          # HTTPS probes per cycle through the ACTIVE tunnel
-    option health_min_success_pct '85'     # >= this rate is HEALTHY
+    option health_probe_count '6'          # HTTPS probes per cycle through the ACTIVE tunnel
+    option health_min_success_pct '80'     # >= this rate is HEALTHY
     option health_degrade_pct '50'         # >= this rate is DEGRADED, below is BROKEN
     option health_confirm_cycles '2'       # Hysteresis: cycles before any action
     option health_history_size '720'       # Sliding history length (samples)

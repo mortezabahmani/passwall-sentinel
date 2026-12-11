@@ -28,6 +28,12 @@ Field finding that motivated this release: on a single CDN-fronted node, **50–
 - **Permanent lockout risk:** the old watchdog set `passwall2.@global[0].enabled='0'` and never re-enabled it. The bypass is now opt-in (`failsafe_emergency_disable`, default `0`) and always arms a detached timer that restores proxying after `failsafe_recover_after` minutes.
 - Running the full benchmark from the 2-minute watchdog is gone (it was slow and overlapped itself); failover now reuses the last ranking.
 
+### Fixed in 1.1.0-r2 (metric accuracy)
+- **Stale post-apply reading:** `pwsentinel apply` now samples the new path immediately, and the LuCI card flags a sample taken on a different node than the active one.
+- **Pinned 75% / coarse granularity:** with 4 probes over 3 targets the middle target received exactly one probe per cycle, so a consistently filtered endpoint (TLS reset on `www.google.com/generate_204`) pinned the rate at 3/4 forever — and the within-cycle quarantine needed 2 samples, so it never fired. Probe count now defaults to 6, the starting target rotates each cycle, and quarantine counts **cross-cycle strikes** (2 consecutive zero-success cycles) with a 30-minute TTL.
+- **Failover storm guard:** a failed failover now arms a 30-minute cooldown, so a dead upstream cannot restart PassWall 2 every cycle.
+- Defaults tuned: `health_probe_count=6`, `health_min_success_pct=80` (5/6 passes) since a 4-probe sample can only express 0/25/50/75/100%.
+
 ### Safety
 - The sampler takes a PID lock, so cron and UI runs cannot overlap.
 - Default configuration is **report-only**: `health_auto_failover='0'` and `failsafe_emergency_disable='0'`.

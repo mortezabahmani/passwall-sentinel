@@ -265,16 +265,27 @@ end
 -- not a bad tunnel. Skipped for one cycle, then re-evaluated.
 -- ---------------------------------------------------------------------------
 
-local function load_quarantine()
-    local set = {}
-    local now = os.time()
+local function load_qstate()
+    local st = {}
     for _, line in ipairs(split(read_file(QUARANTINE) or "", "\n")) do
-        local url, ts = line:match("^(.-)\t(%d+)$")
-        if url and (now - (tonumber(ts) or 0)) < QUARANTINE_TTL then
-            set[url] = tonumber(ts)
+        local url, strikes, until_ts = line:match("^(.-)\t(%d+)\t(%d+)$")
+        if url then
+            st[url] = { strikes = tonumber(strikes) or 0, until_ts = tonumber(until_ts) or 0 }
         end
     end
-    return set
+    return st
+end
+
+local function save_qstate(st)
+    local now_ts = os.time()
+    local lines = {}
+    for url, e in pairs(st) do
+        if e.strikes > 0 or e.until_ts > now_ts then
+            lines[#lines + 1] = string.format("%s\t%d\t%d", url, e.strikes, e.until_ts)
+        end
+    end
+    table.sort(lines)
+    write_file(QUARANTINE, #lines > 0 and (table.concat(lines, "\n") .. "\n") or "")
 end
 
 -- ---------------------------------------------------------------------------
@@ -329,27 +340,31 @@ local function pick_next_node(current_id)
     return best, nil
 end
 
-local function sample(probe_count, targets)
-    local quarantine = load_quarantine()
+local function sample(probe_count, targets, offset)
+    local qstate = load_qstate()
+    local now_ts = os.time()
+
     local usable = {}
     for _, t in ipairs(targets) do
-        if not quarantine[t] then usable[#usable + 1] = t end
+        local q = qstate[t]
+        if not q or q.until_ts <= now_ts then usable[#usable + 1] = t end
     end
     if #usable == 0 then usable = targets end
+
+    -- Rotate the starting target every cycle so the extra probe does not always
+    -- land on the same endpoint (very low probe counts are otherwise biased).
+    offset = math.floor((offset or 0) % #usable)
 
     local samples = {}
     local ok_n, total_n = 0, 0
     for i = 1, probe_count do
-        local url = usable[((i - 1) % #usable) + 1]
+        local url = usable[((i - 1 + offset) % #usable) + 1]
         local r = probe(url)
         samples[#samples + 1] = r
         total_n = total_n + 1
         if r.ok then ok_n = ok_n + 1 end
     end
 
-    -- refresh quarantine for the next cycle: a target that fails while others
-    -- work is a bad target, not a bad tunnel. Entries expire after the TTL so a
-    -- blocked site cannot permanently shrink the sample.
     local per_target = {}
     for _, s in ipairs(samples) do
         local e = per_target[s.url] or { ok = 0, total = 0 }
@@ -357,52 +372,54 @@ local function sample(probe_count, targets)
         if s.ok then e.ok = e.ok + 1 end
         per_target[s.url] = e
     end
+
     local working = 0
     for _, e in pairs(per_target) do
         if e.ok > 0 then working = working + 1 end
     end
-
-    local now_ts = os.time()
-    local next_q = {}
-    for url, ts in pairs(quarantine) do
-        if (now_ts - ts) < QUARANTINE_TTL then next_q[url] = ts end
-    end
-    for url, e in pairs(per_target) do
-        if e.ok > 0 then next_q[url] = nil end
-    end
-
-    -- Only blame a target when the path as a whole is mostly working and the
-    -- target had a fair chance; otherwise the tunnel is the problem, not the site.
     local global_rate = total_n > 0 and ((ok_n * 100) / total_n) or 0
+
+    -- Cross-cycle strikes: a target that fails two cycles in a row while the
+    -- path as a whole is mostly working is a filtered/mikbehaving endpoint, not
+    -- a broken tunnel. (A within-cycle count is not enough: with 3 targets and
+    -- 4 probes the middle target only ever gets one probe.)
     for url, e in pairs(per_target) do
-        if e.ok == 0 and e.total >= 2 and working > 0 and global_rate >= 60 then
-            next_q[url] = now_ts
+        local qs = qstate[url] or { strikes = 0, until_ts = 0 }
+        if e.ok == 0 then
+            qs.strikes = qs.strikes + 1
+            if qs.strikes >= 2 and working > 0 and global_rate >= 60 then
+                qs.until_ts = now_ts + QUARANTINE_TTL
+                qs.strikes = 0
+            end
+        else
+            qs.strikes = 0
+            qs.until_ts = 0
         end
+        qstate[url] = qs
     end
 
-    -- Always keep at least two targets in rotation, even if one is filtered.
-    local function active_count(q)
+    -- Always keep at least two targets in rotation.
+    local function active_count()
         local n = 0
         for _, t in ipairs(targets) do
-            if not q[t] then n = n + 1 end
+            local q = qstate[t]
+            if not q or q.until_ts <= now_ts then n = n + 1 end
         end
         return n
     end
-    while active_count(next_q) < 2 do
-        local oldest, oldest_ts
-        for url, ts in pairs(next_q) do
-            if not oldest_ts or ts < oldest_ts then oldest, oldest_ts = url, ts end
+    while active_count() < 2 do
+        local pick, pick_ts
+        for url, q in pairs(qstate) do
+            if q.until_ts > now_ts and (not pick_ts or q.until_ts < pick_ts) then
+                pick, pick_ts = url, q.until_ts
+            end
         end
-        if not oldest then break end
-        next_q[oldest] = nil
+        if not pick then break end
+        qstate[pick].until_ts = 0
+        qstate[pick].strikes = 0
     end
 
-    local lines = {}
-    for url, ts in pairs(next_q) do
-        lines[#lines + 1] = string.format("%s\t%d", url, ts)
-    end
-    table.sort(lines)
-    write_file(QUARANTINE, #lines > 0 and (table.concat(lines, "\n") .. "\n") or "")
+    save_qstate(qstate)
 
     return samples, ok_n, total_n
 end
@@ -414,8 +431,8 @@ end
 function M.run(opts)
     opts = opts or {}
 
-    local probe_count = tonumber(uci:get("pwsentinel", "main", "health_probe_count")) or 4
-    local min_ok      = tonumber(uci:get("pwsentinel", "main", "health_min_success_pct")) or 85
+    local probe_count = tonumber(uci:get("pwsentinel", "main", "health_probe_count")) or 6
+    local min_ok      = tonumber(uci:get("pwsentinel", "main", "health_min_success_pct")) or 80
     local deg_ok      = tonumber(uci:get("pwsentinel", "main", "health_degrade_pct")) or 50
     local hist_max    = tonumber(uci:get("pwsentinel", "main", "health_history_size")) or 720
 
@@ -442,7 +459,8 @@ function M.run(opts)
     local node_id = uci:get("passwall2", "rulenode", "default_node") or "None"
     local node_name = node_id ~= "None" and (uci:get("passwall2", node_id, "remarks") or node_id) or "None"
 
-    local samples, ok_n, total_n = sample(probe_count, targets)
+    local history = load_history(hist_max)
+    local samples, ok_n, total_n = sample(probe_count, targets, #history)
     local base = baseline()
 
     local rate = total_n > 0 and math.floor((ok_n * 100) / total_n + 0.5) or 0
@@ -476,7 +494,6 @@ function M.run(opts)
         end
     end
 
-    local history = load_history(hist_max)
     local now = os.date("%Y-%m-%d %H:%M:%S")
     history[#history + 1] = {
         time = now, ok = ok_n, total = total_n, rate = rate,
@@ -517,8 +534,14 @@ function M.run(opts)
     local confirm = tonumber(uci:get("pwsentinel", "main", "health_confirm_cycles")) or 2
     local did_failover = false
 
+    -- Cooldown after a failed failover, so a genuinely dead upstream cannot make
+    -- the watchdog restart PassWall 2 every cycle.
+    local cooldown_file = STATE_DIR .. "/health_cooldown"
+    local cooldown_until = tonumber(trim(read_file(cooldown_file) or "0")) or 0
+
     if opts.failover and auto_ok and (verdict == "BROKEN" or verdict == "DEGRADED")
-       and streak >= confirm and base.wan_up and base.gateway_ok then
+       and streak >= confirm and base.wan_up and base.gateway_ok
+       and os.time() >= cooldown_until then
         local apply_mod = require("pwsentinel.apply")
         local next_id, err = pick_next_node(node_id)
         if next_id then
@@ -529,17 +552,19 @@ function M.run(opts)
             end
             apply_mod.apply(next_id, nil, nil, nil)
             -- re-sample on the new path to decide whether to keep it
-            local s2, ok2, tot2 = sample(probe_count, targets)
+            local s2, ok2, tot2 = sample(probe_count, targets, #history + 1)
             local rate2 = tot2 > 0 and math.floor((ok2 * 100) / tot2 + 0.5) or 0
             if rate2 < min_ok then
                 if not opts.json then
                     print(string.format("[health] new path only %d%% -> rolling back", rate2))
                 end
                 apply_mod.restore_backup()
+                write_file(cooldown_file, tostring(os.time() + 1800) .. "\n")
             else
                 did_failover = true
                 payload.failover = { from = node_id, to = next_id, rate_after = rate2 }
                 code = 0
+                write_file(cooldown_file, "0\n")
             end
         elseif not opts.json then
             print("[health] failover skipped: " .. tostring(err))

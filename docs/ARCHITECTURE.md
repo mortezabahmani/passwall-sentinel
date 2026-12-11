@@ -141,9 +141,9 @@ Tests all 50 resolvers in [`dns_list.lua`](../files/usr/share/pwsentinel/dns_lis
   - Periodic benchmark per `check_interval` (`1h`, `2h`, `6h`, `12h`, `1d` at 04:00, `1w` Sunday 04:00).
   - Watchdog per `failsafe_check_interval` (`1m`, `2m` default, `5m`, `10m`).
 - [`health.lua`](../files/usr/share/pwsentinel/health.lua) is the sampling engine:
-  - Sends `health_probe_count` HTTPS probes (default 4) through the **live** tunnel, so it measures what clients actually experience rather than a direct-WAN TCP handshake.
+  - Sends `health_probe_count` HTTPS probes (default 6, start target rotates each cycle) through the **live** tunnel, so it measures what clients actually experience rather than a direct-WAN TCP handshake.
   - Classifies every failure: `RESET`, `TLS_FAIL`, `TIMEOUT`, `DNS_FAIL`, `EMPTY_REPLY`, and appends `_AT_PROXY` when the TCP connect was accepted locally in <100 ms (the "first attempt fails" signature).
-  - Computes a **success rate**, mapped to `HEALTHY` (≥ `health_min_success_pct`, default 85), `DEGRADED` (≥ `health_degrade_pct`, default 50), `BROKEN`, or `LINK_DOWN` when the WAN/gateway itself is unreachable.
+  - Computes a **success rate**, mapped to `HEALTHY` (≥ `health_min_success_pct`, default 80), `DEGRADED` (≥ `health_degrade_pct`, default 50), `BROKEN`, or `LINK_DOWN` when the WAN/gateway itself is unreachable.
   - Keeps a sliding history (`/var/run/pwsentinel/health_history.tsv`, up to `health_history_size` samples) and a consecutive-failure streak used for hysteresis.
   - Quarantines a probe target that fails while others succeed (TTL 30 min), so one filtered endpoint cannot masquerade as a broken tunnel; at least two targets always stay in rotation.
   - Writes `/var/run/pwsentinel/health.json` for the LuCI quality card. Exit codes: `0` healthy, `2` degraded, `3` broken, `4` link down.
