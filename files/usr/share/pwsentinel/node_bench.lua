@@ -39,9 +39,34 @@ local function test_tcp_and_jitter(host, port, iface)
     return avg_rtt, jitter
 end
 
+local function self_pid()
+    local f = io.open("/proc/self/stat", "r")
+    if not f then return 0 end
+    local line = f:read("*l") or ""
+    f:close()
+    return tonumber(line:match("^(%d+)")) or 0
+end
+
+local function wait_for_listen(port)
+    -- app.sh needs a moment to bring the ephemeral SOCKS listener up; a fixed
+    -- sleep scored healthy nodes as FAIL on slow ARM starts.
+    for _ = 1, 15 do
+        if probe_tcp_once("127.0.0.1", port, nil, 200) then return true end
+        os.execute("sleep 0.2")
+    end
+    return false
+end
+
 local function deep_test_node(node_id)
-    local test_port = 48950
-    local flag = "url_test_" .. node_id
+    if type(node_id) ~= "string" or not node_id:match("^[%w_%-]+$") then
+        return nil, "FAIL"
+    end
+    -- Per-process port and flag: overlapping UI/cron/CLI benchmarks must not
+    -- share a listener (one run's curl measured another run's node) or kill
+    -- each other's ephemeral processes during cleanup.
+    local pid = self_pid()
+    local test_port = 48950 + (pid % 10000)
+    local flag = string.format("url_test_%s_%d", node_id, pid)
     local cfg_file = string.format("%s.json", flag)
 
     -- Ephemeral socks5 launcher via PassWall 2 runtime
@@ -50,7 +75,7 @@ local function deep_test_node(node_id)
         flag, node_id, test_port, cfg_file
     )
     os.execute(start_cmd)
-    os.execute("sleep 1")
+    wait_for_listen(test_port)
 
     local curl_cmd = string.format(
         "curl --connect-timeout 3 --max-time 5 -s -w '%%{http_code}:%%{time_starttransfer}' -x socks5h://127.0.0.1:%d 'http://www.apple.com/library/test/success.html' 2>/dev/null",
@@ -118,12 +143,12 @@ function M.run(opts)
 
     -- 1. Read all valid proxy nodes from PassWall 2 UCI
     uci:foreach("passwall2", "nodes", function(s)
-        if s.address and s.port and s.remarks and
-           not s.remarks:match("rulenode") and
-           not s.remarks:match("Example") and
-           not s.remarks:match("Front") and
-           not s.remarks:match("Game") and
-           not s.remarks:match("1TB") then
+        local remarks = s.remarks or ""
+        local remarks_l = remarks:lower()
+        local is_example = (s[".name"] == "examplenode") or remarks_l:match("^example") ~= nil
+        local is_traffic_info = remarks:find("/1TB", 1, true) or remarks_l:find("/%d+%.?%d*tb") or remarks:find("/1024", 1, true)
+        if s.address and s.port and s.remarks and not is_example and not is_traffic_info
+           and remarks_l ~= "rulenode" then
             table.insert(nodes, {
                 id = s[".name"],
                 remarks = s.remarks,
@@ -214,9 +239,9 @@ function M.run(opts)
             an.score = an.tcp_rtt + ((an.jitter or 0) * 0.5)
             table.insert(result_nodes, an)
         end
-        if #result_nodes > 0 and not best_node then
-            best_node = result_nodes[1]
-        end
+        -- Deliberately no winner here: a node that never passed the deep test
+        -- must not be saved as best_node_id or auto-applied. It stays visible
+        -- in the table as TCP_ONLY for manual inspection.
     end
 
     return {

@@ -30,6 +30,7 @@ EOF
 
 case "$1" in
     start-bench)
+        shift
         STATE_DIR="/var/run/pwsentinel"
         mkdir -p "$STATE_DIR"
         LOG_FILE="${STATE_DIR}/benchmark.log"
@@ -40,7 +41,7 @@ case "$1" in
         fi
         echo "=== Benchmark Initiated: $(date) ===" > "$LOG_FILE"
         (
-            lua /usr/share/pwsentinel/main.lua check "$2" >> "$LOG_FILE" 2>&1
+            lua /usr/share/pwsentinel/main.lua check "$@" >> "$LOG_FILE" 2>&1
             echo "" >> "$LOG_FILE"
             echo "=== __BENCHMARK_COMPLETE__ ===" >> "$LOG_FILE"
             rm -f "$PID_FILE"
@@ -83,11 +84,39 @@ case "$1" in
             echo "IDLE"
         fi
         ;;
+    start-rollback)
+        STATE_DIR="/var/run/pwsentinel"
+        mkdir -p "$STATE_DIR"
+        LOG_FILE="${STATE_DIR}/rollback.log"
+        PID_FILE="${STATE_DIR}/rollback.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "ALREADY_RUNNING"
+            exit 0
+        fi
+        echo "=== Rollback Initiated: $(date) ===" > "$LOG_FILE"
+        (
+            lua /usr/share/pwsentinel/main.lua rollback >> "$LOG_FILE" 2>&1
+            echo "" >> "$LOG_FILE"
+            echo "=== __ROLLBACK_COMPLETE__ ===" >> "$LOG_FILE"
+            rm -f "$PID_FILE"
+        ) </dev/null >/dev/null 2>&1 &
+        echo $! > "$PID_FILE"
+        echo "OK"
+        ;;
+    rollback-status)
+        PID_FILE="/var/run/pwsentinel/rollback.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "RUNNING"
+        else
+            echo "IDLE"
+        fi
+        ;;
     health)
         shift
         lua /usr/share/pwsentinel/main.lua health "$@"
         ;;
     start-health)
+        shift
         STATE_DIR="/var/run/pwsentinel"
         mkdir -p "$STATE_DIR"
         LOG_FILE="${STATE_DIR}/health.log"
@@ -98,7 +127,7 @@ case "$1" in
         fi
         echo "=== Health Sample Initiated: $(date) ===" > "$LOG_FILE"
         (
-            lua /usr/share/pwsentinel/main.lua health >> "$LOG_FILE" 2>&1
+            lua /usr/share/pwsentinel/main.lua health "$@" >> "$LOG_FILE" 2>&1
             echo "" >> "$LOG_FILE"
             echo "=== __HEALTH_COMPLETE__ ===" >> "$LOG_FILE"
             rm -f "$PID_FILE"
@@ -114,27 +143,19 @@ case "$1" in
             echo "IDLE"
         fi
         ;;
-    check|test-nodes|test-dns|status|apply)
-        lua /usr/share/pwsentinel/main.lua "$1" "$2"
-        ;;
-    rollback)
-        lua -e '
-            package.path = package.path .. ";/usr/share/?.lua;/usr/share/pwsentinel/?.lua"
-            local apply_mod = require("pwsentinel.apply")
-            if apply_mod.restore_backup() then
-                print("Successfully rolled back PassWall 2 to previous snapshot.")
-            else
-                print("Error: No backup snapshot found to rollback.")
-            end
-        '
+    check|test-nodes|test-dns|status|apply|rollback)
+        cmd="$1"
+        shift
+        lua /usr/share/pwsentinel/main.lua "$cmd" "$@"
         ;;
     failsafe)
         /bin/sh "${SHARE_DIR}/failsafe.sh"
         ;;
     version)
-        echo "passwall-sentinel v1.1.0 (OpenWrt/APK/OPKG compatible)"
+        echo "passwall-sentinel v1.1.1 (OpenWrt/APK/OPKG compatible)"
         ;;
     *)
-        show_help
+        show_help >&2
+        exit 1
         ;;
 esac

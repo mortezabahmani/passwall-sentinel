@@ -6,13 +6,26 @@ START=95
 STOP=10
 
 CRON_FILE="/etc/crontabs/root"
+BYPASS_MARKER="/etc/config/.pwsentinel_bypass"
+
+recover_bypass() {
+    [ -f "${BYPASS_MARKER}" ] || return 0
+    if [ "$(uci -q get passwall2.@global[0].enabled)" = "0" ]; then
+        uci set passwall2.@global[0].enabled='1'
+        uci commit passwall2
+        /etc/init.d/passwall2 reload >/dev/null 2>&1
+        logger -t pwsentinel "Boot recovery: emergency bypass marker found, PassWall 2 re-enabled."
+    fi
+    rm -f "${BYPASS_MARKER}"
+}
 
 setup_cron() {
     local enabled=$(uci -q get pwsentinel.main.enabled || echo "0")
     local interval=$(uci -q get pwsentinel.main.check_interval || echo "6h")
     
-    # Remove existing pwsentinel cron entries
-    [ -f "$CRON_FILE" ] && sed -i '/pwsentinel/d' "$CRON_FILE"
+    # Remove only this app's own cron entries (lines invoking our binary),
+    # never unrelated user lines that merely mention the word.
+    [ -f "$CRON_FILE" ] && sed -i '\|/usr/bin/pwsentinel|d' "$CRON_FILE"
 
     if [ "$enabled" = "1" ]; then
         # Parse interval: 1h, 6h, 12h, 1d, 1w
@@ -24,6 +37,7 @@ setup_cron() {
             12h) cron_expr="0 */12 * * *" ;;
             1d)  cron_expr="0 4 * * *" ;;
             1w)  cron_expr="0 4 * * 0" ;;
+            *)   logger -t pwsentinel "Unknown check_interval '${interval}'; using 6h." ;;
         esac
 
         mkdir -p /etc/crontabs
@@ -38,14 +52,19 @@ setup_cron() {
             10m) watchdog_expr="*/10 * * * *" ;;
         esac
         echo "$watchdog_expr /usr/bin/pwsentinel failsafe >/dev/null 2>&1" >> "$CRON_FILE"
-        /etc/init.d/cron restart >/dev/null 2>&1
     fi
+
+    # Always reload cron after rewriting the file, including when disabled:
+    # otherwise stale benchmark lines keep firing after the user turns the
+    # app off in LuCI.
+    mkdir -p /etc/crontabs
+    /etc/init.d/cron restart >/dev/null 2>&1
 }
 
 start_service() {
-    local enabled=$(uci -q get pwsentinel.main.enabled || echo "0")
-    [ "$enabled" != "1" ] && return 0
-
+    recover_bypass
+    # Always reconcile cron: when the app is disabled this removes its lines
+    # (and reloads cron) instead of leaving a scheduled benchmark running.
     setup_cron
 }
 
@@ -54,7 +73,7 @@ reload_service() {
 }
 
 stop_service() {
-    [ -f "$CRON_FILE" ] && sed -i '/pwsentinel/d' "$CRON_FILE"
+    [ -f "$CRON_FILE" ] && sed -i '\|/usr/bin/pwsentinel|d' "$CRON_FILE"
     /etc/init.d/cron restart >/dev/null 2>&1
 }
 

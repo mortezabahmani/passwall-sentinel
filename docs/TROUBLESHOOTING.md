@@ -1,113 +1,108 @@
-# PassWall Sentinel Troubleshooting Guide
+# Troubleshooting
 
-This guide covers every real-world OpenWrt, LuCI, RPCD, and network issue diagnosed during development and production testing, along with exact verification commands.
+Symptom first, then the check that proves it, then the fix.
 
----
+## `Benchmark failed: Permission denied` (or apply/rollback)
 
-## 1. `Benchmark failed: Permission denied` (or Rollback/Apply Permission Error)
+**Check:** the ACL really is the shipped one and rpcd has reloaded:
 
-### Symptom
-Clicking **`⚡ Run Benchmark Now`** or other action buttons immediately pops up a red notification with `Permission denied`.
-
-### Cause
-On modern OpenWrt (`rpcd` + `cgi-io`), top-level `"exec"` JSON blocks inside ACL files are ignored. Permissions must be explicitly declared under `"read"` and `"write"` using `"cgi-io": ["exec"]`, `"file": { "/path": ["exec"] }`, and `"ubus"`.
-
-### Verification & Fix
-Verify [`/usr/share/rpcd/acl.d/luci-app-pwsentinel.json`](../files/usr/share/rpcd/acl.d/luci-app-pwsentinel.json) is installed cleanly and reload `rpcd`:
 ```sh
+cat /usr/share/rpcd/acl.d/luci-app-pwsentinel.json | head -5
 /etc/init.d/rpcd restart
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/
 ```
 
----
+**Cause:** on current OpenWrt, a top-level `"exec"` block in an ACL file is ignored. Permissions must sit under `read`/`write` as `"cgi-io": ["exec"]`, `"file": { "/path": ["exec"] }`, and `ubus`. The shipped ACL grants exactly the state files the page reads and exec on `/usr/bin/pwsentinel*`.
 
-## 2. `XHR request aborted by browser` on Benchmark or Apply
+## `XHR request aborted by browser` after ~30–60 s
 
-### Symptom
-Wait cursor spins for 30 or 60 seconds, then fails with `Benchmark failed: XHR request aborted by browser` or `Apply failed: XHR request aborted by browser`.
+**Cause:** a synchronous CGI/RPC call hitting `uhttpd`'s 60 s `script_timeout` or rpcd's 30 s pipe wait. A full benchmark takes 90–120 s and a PassWall 2 restart ~40 s, so they must run detached.
 
-### Root Cause
-1. **`uhttpd` 60-second `script_timeout`:** Full node + 50-DNS benchmarks run ~90–120 seconds, exceeding CGI limits.
-2. **`rpcd` 30-second pipe hang (`UBUS_STATUS_TIMEOUT` code 7):** Background commands spawned without closing standard file descriptors keep `rpcd` pipes open until timeout.
-3. **PassWall 2 Full Restart (~39s):** `/etc/init.d/passwall2 reload` triggers a full restart (~38.8s) and resets active firewall/socket tables.
+**Fix/check:** use a current build — LuCI calls `start-bench`/`start-health`/`start-apply`/`start-rollback` through `fs.exec` (returns in ~30 ms) and polls the log file. Verify on the router:
 
-### Fix
-Ensure you are running the latest async [`pwsentinel`](../files/usr/bin/pwsentinel) (`start-bench` / `start-apply` with `</dev/null >/dev/null 2>&1 &`) and [`overview.js`](../files/www/luci-static/resources/view/pwsentinel/overview.js) (which calls `fs.exec` cleanly in ~30 ms and polls `/var/run/pwsentinel/*.log`).
-
-Verify async invocation directly via UBUS on the router:
 ```sh
-/usr/bin/pwsentinel start-bench
-# Must return "OK" immediately
-/usr/bin/pwsentinel bench-status
-# Shows "RUNNING" while active, "IDLE" when complete
+pwsentinel start-bench    # prints OK immediately
+pwsentinel bench-status   # RUNNING while it works, IDLE when done
 ```
 
----
+If you see this on rollback specifically, you are on a pre-1.1.1 build: rollback is background since 1.1.1.
 
-## 3. Status Card Shows `Pending First Check` / `Unknown` After Benchmark
+## Cards say `Pending First Check` / `Unknown`, or the quality % looks stale
 
-### Symptom
-Tables appear or finish in the log modal, yet the top summary cards still display `Active PassWall 2 Node: Unknown` and `Latest Benchmark Winner: Pending First Check`.
+**Checks:**
 
-### Cause
-- RPCD blocks `fs.read('/etc/config/...')` raw reads.
-- Status cards must load configuration through OpenWrt's native `uci.load('passwall2')` and `uci.load('pwsentinel')`, which requires `"ubus": { "uci": ["get", "set", "commit"] }` in the ACL file.
-- Alternatively, browser cache may still be serving an older `overview.js`!
+```sh
+ubus call uci get '{"config": "pwsentinel", "section": "main", "option": "best_node_name"}'
+ls -l /var/run/pwsentinel/latest_benchmark.json /var/run/pwsentinel/health.json
+```
 
-### Fix
-1. Verify ACL includes `"uci": ["get"]` (and `"set", "commit"` under write) and restart `rpcd`:
-   ```sh
-   ubus call uci get '{"config": "pwsentinel", "section": "main", "option": "best_node_name"}'
-   ```
-2. Bust browser theme cache (especially **Proton2025**, which caches JS modules by `pkgs_update_time`):
-   ```sh
-   # On APK-based OpenWrt 25.x+:
-   touch /lib/apk/db/installed
-   # Or on OPKG-based OpenWrt:
-   touch /usr/lib/opkg/status
-   rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/
-   ```
-   Then hard-refresh the browser with **Ctrl+F5** (or **Cmd+Shift+R**).
+**Causes, in order of likelihood:**
 
----
+1. **Browser cache.** Themes like Proton2025 cache JS by package timestamp. Hard-refresh (Ctrl+F5 / Cmd+Shift+R), or on the router `touch /lib/apk/db/installed` (apk builds) / `touch /usr/lib/opkg/status` (opkg), clear `/tmp/luci-*cache`, restart rpcd.
+2. **The quality card is showing an older sample.** The card header says which node was sampled (`sampled on …`). If it also says *not the active node*, the sample predates your last apply — run **🩺 Health Check**. Since 1.1.1 apply refreshes the sample itself and the card polls `health.json` every 30 s, a stuck % after apply should not happen.
+3. **RPCD blocked a read.** Config must load via `uci.load()`, not `fs.read('/etc/config/…')`, and the ACL must include the `ubus.uci` grants.
 
-## 4. Tables Remain Empty After Refresh
+## Health stuck at the same percentage (e.g. always 75%)
 
-### Symptom
-Benchmark completes in the terminal modal, you click **Refresh View & Show Tables**, and no DNS or node tables show up—or the Node Ranking table says `No active candidate nodes recorded.`
+**Check what the samples actually look like:**
 
-### Causes & Solutions
-1. **No `ubus file:read` permission or `/var/run` symlink mismatch:**  
-   LuCI needs `"ubus": { "file": ["read", ...] }` and `/tmp/run/pwsentinel/*` in the ACL because OpenWrt links `/var/run -> /tmp/run`. Check:
-   ```sh
-   ls -l /var/run/pwsentinel/latest_benchmark.json
-   ```
-2. **All First 15 Nodes Failed HTTP Probe:**  
-   If many top-ping nodes are blocked by DPI firewalls, Phase 2 can fail before reaching working CDN nodes. Modern versions test up to **30 nodes** (`target_working * 6`) with `3s/5s` curl timeouts and fall back to showing `TCP_ONLY` reachable nodes so the table is never blank.
+```sh
+pwsentinel health
+tail -5 /var/run/pwsentinel/health_history.tsv
+cat /var/run/pwsentinel/health_quarantine
+```
 
----
+**Causes:**
 
-## 5. Why Do Foreign DoH Servers Show `ERR_000` Over Direct WAN?
+- **Too few probes.** With 4 probes the only possible rates are 0/25/50/75/100, and with 3 targets the middle target always got exactly one probe — a filtered endpoint (e.g. TLS resets to `google.com/generate_204`) pinned the rate at 75% forever. Defaults are now 6 probes with a rotating start target, and such a target earns a quarantine strike per failed cycle (30 min after two).
+- **The rate is real.** Run the same URL by hand a dozen times through the tunnel. If you get `ok=7 fail=5`, the node really is dropping ~40% of new connections and 60–75% is the honest number. Switching between nodes on the same broken upstream will not move it.
+- **Every candidate is the same CDN family.** Phase 1 measures the CDN edge, so the top-5 can look identical while all failing in Phase 2/health. Raise `max_nodes_to_test` (e.g. to 10) so a non-CDN node in the subscription gets deep-tested too.
 
-### Explanation (Expected Behavior)
-In restricted networks where DPI middleboxes drop or TCP-reset TLS connections to foreign DoH endpoints (`dns.google`, `dns.quad9.net`, `dns.adguard-dns.com`, etc.), raw WAN `curl` queries return `ERR_000`. Wait—notice `Cloudflare (1.1.1.1)` often succeeds (`~600ms`) because its IP-based DoH endpoint stays reachable directly over WAN. Sentinel highlights whichever clean international DoH server actually responds over your physical WAN (`best_doh`).
+## `LINK_DOWN` vs `BROKEN` — which one is it?
 
----
+`pwsentinel health` prints the baseline line (`wan_up`, gateway, inet). Read it before changing nodes:
 
-## 6. Failsafe Triggered and PassWall 2 Turned Off
+- `LINK_DOWN`: WAN interface down, or gateway *and* 1.1.1.1 both silent on ICMP, **and** probes failed. This is the LTE/ISP side. Restarting nodes will not help; check the modem/signal first.
+- `BROKEN`/`DEGRADED` with `wan_up=true`: the direct link is fine, the loss is on the proxy path. Failover territory (if enabled).
+- A silent gateway alone does **not** produce `LINK_DOWN` any more: if probes succeed at ≥ the healthy threshold the verdict is `HEALTHY`, because traffic through the tunnel outranks an ICMP ping. Some CPEs simply do not answer ping.
 
-### Symptom
-Internet works without proxy, and PassWall 2 shows disabled in LuCI. Logs (`logread | grep pwsentinel`) show `Emergency Recovery ACTIVATED`.
+## Health exits 75 / "another sampler run is in progress"
 
-### Explanation & Recovery
-Your primary proxy node failed 3 consecutive 2-minute watchdog probes (including an attempted failover at check #2), so Sentinel safely disabled `passwall2.@global[0].enabled` to prevent a router lockout.
+Exit 75 means the sampler lock was held — a concurrent cron cycle, a UI Health Check, an `apply` post-sample, or a `check` tail sample. It is deliberately *not* treated as healthy (the watchdog logs and does nothing). If it happens constantly, something is re-triggering samples: check `crontab -l` for duplicate lines, and note the watchdog and a manual Health Check overlapping is normal and harmless.
 
-To recover:
-1. Run `pwsentinel check` or click **`⚡ Run Benchmark Now`** in LuCI to find an active healthy node.
-2. Re-enable PassWall 2 (`uci set passwall2.@global[0].enabled='1' && uci commit passwall2`) or click **`✅ Apply Recommendation`** and verify PassWall is enabled.
+## Tables empty, or "No healthy nodes found" after a benchmark
 
----
+- Phase 2 gives up after `max_nodes_to_test × 6` candidates. During heavy filtering the first candidates by ping may all fail the deep test. Modern builds keep testing up to 30 nodes (default) and fall back to showing `TCP_ONLY` rows — but with no deep-test winner, `best_node` is intentionally empty and **nothing is applied**. Raise `max_nodes_to_test`, or check whether the subscription's nodes are reachable at all from the WAN side (`pwsentinel test-nodes` shows Phase 1 output).
+- If the tables are empty *after* a successful modal run, the page could not read `latest_benchmark.json` — see the ACL/cache item above and confirm the `/var/run/pwsentinel/*` grants (both `/var/run` and `/tmp/run` paths are listed).
 
-## 7. SSH `Permission denied` During Rapid Scripts (Dropbear Rate Limiting)
+## Foreign DoH shows `ERR_000` on direct WAN
 
-If running multiple rapid `ssh` / `scp` commands from automation scripts against the router triggers sudden `Permission denied` errors even with valid credentials, OpenWrt's Dropbear SSH daemon rate-limiter has temporarily throttled connections. Space SSH commands by 4–5 seconds or combine them into a single SSH session.
+Expected on filtered networks: the DNS audit runs `curl` on the raw WAN interface, and DPI resets/drops TLS to known DoH hostnames (`dns.google`, `dns.quad9.net`, …). Sentinel picks whichever clean DoH actually answers directly (`best_doh`); IP-based endpoints such as `https://1.1.1.1/dns-query` often survive. `ERR_000` in the *direct* audit says nothing about that resolver through the tunnel.
+
+## Apply says verification failed and rolled back
+
+Read `apply.log` step by step. The usual causes:
+
+- The new node is genuinely dead from this router (Phase-2 winner, but the full tunnel with the new DoH does not come up within 25 s + 4 s warmup). The snapshot is restored automatically; pick the next candidate or re-run the benchmark.
+- `Failed to create safety backup` — `/etc/pwsentinel/` is not writable (should not happen on a normal install; the snapshot dir is created by `install.sh`/`apply.lua`).
+- Direct DNS is only written when the winner passed the UDP poison check (`best_direct_dns_protocol='udp'`). A TCP-only/DoH-only direct winner is logged as advisory and skipped on purpose.
+
+## Failsafe bypassed PassWall 2 (proxy off, direct internet works)
+
+Expected only if you opted in (`failsafe_emergency_disable='1'`). Recovery is automatic twice over: a timer re-enables PassWall 2 after `failsafe_recover_after` minutes, and the persistent marker `/etc/config/.pwsentinel_bypass` makes the init script re-enable it on next start (including after a reboot). To end it now:
+
+```sh
+uci set passwall2.@global[0].enabled='1' && uci commit passwall2
+/etc/init.d/passwall2 reload
+rm -f /etc/config/.pwsentinel_bypass
+```
+
+If this keeps happening, the tunnel really is broken at the threshold you set — read `logread | grep pwsentinel` and the health history before raising thresholds.
+
+## Rollback says no snapshot found
+
+Snapshots live at `/etc/pwsentinel/backup_passwall2.uci` (previous generation: `.prev.uci`); pre-1.1.1 builds kept the only copy in `/var/run` (tmpfs), so after a reboot it was simply gone. `restore_backup()` falls back to the legacy path if present. If neither exists, there is nothing to restore — the last `apply` before the reboot is the configuration you are on; re-run a benchmark to get a fresh recommendation. Note only the latest snapshot is used by rollback; `.prev.uci` is a manual last resort (`cp /etc/pwsentinel/backup_passwall2.prev.uci /etc/config/passwall2`).
+
+## SSH `Permission denied` during scripts
+
+That's Dropbear rate-limiting rapid connections, not bad credentials. Batch commands into one session or space them a few seconds apart.

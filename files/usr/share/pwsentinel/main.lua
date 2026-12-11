@@ -3,12 +3,12 @@ io.stdout:setvbuf("no")
 package.path = package.path .. ";/usr/share/?.lua;/usr/share/pwsentinel/?.lua"
 
 local uci = require("uci").cursor()
+local json_mod = require("pwsentinel.json")
 local node_bench = require("pwsentinel.node_bench")
 local dns_bench = require("pwsentinel.dns_bench")
 local apply_mod = require("pwsentinel.apply")
 
 local action = arg[1] or "check"
-local opt = arg[2]
 
 local STATE_DIR = "/var/run/pwsentinel"
 local BENCHMARK_JSON = STATE_DIR .. "/latest_benchmark.json"
@@ -17,43 +17,44 @@ local function ensure_state_dir()
     os.execute(string.format("mkdir -p %s", STATE_DIR))
 end
 
--- Lightweight JSON serializer in pure Lua
-local function to_json(val)
-    local t = type(val)
-    if t == "table" then
-        local is_array = (#val > 0) or (next(val) == nil and tostring(val):find("table"))
-        for k, _ in pairs(val) do
-            if type(k) == "string" then is_array = false; break end
-        end
-        local parts = {}
-        if is_array then
-            for _, v in ipairs(val) do
-                table.insert(parts, to_json(v))
-            end
-            return "[" .. table.concat(parts, ",") .. "]"
-        else
-            for k, v in pairs(val) do
-                table.insert(parts, string.format("%q:%s", tostring(k), to_json(v)))
-            end
-            return "{" .. table.concat(parts, ",") .. "}"
-        end
-    elseif t == "number" then
-        return tostring(val)
-    elseif t == "boolean" then
-        return val and "true" or "false"
-    elseif t == "string" then
-        return string.format("%q", val)
-    else
-        return "null"
-    end
+local function clamp_int(v, lo, hi, fallback)
+    local n = tonumber(v)
+    if not n then return fallback end
+    n = math.floor(n)
+    if n < lo then return lo end
+    if n > hi then return hi end
+    return n
 end
+
+-- Direct DNS is only applied when the UDP probe passed its poison check. A
+-- TCP-only or DoH-only winner stays an advisory recommendation: PassWall 2's
+-- direct_dns setting is a plain UDP/TCP server, not a DoH endpoint.
+local function verified_direct_dns(entry)
+    if entry and entry.udp_status == "OK" and entry.ip then
+        return { ip = entry.ip, protocol = "udp" }
+    end
+    return nil
+end
+
 
 if action == "check" then
     ensure_state_dir()
     local auto_apply = uci:get("pwsentinel", "main", "auto_apply") or "0"
-    local max_candidates = tonumber(uci:get("pwsentinel", "main", "max_nodes_to_test")) or 5
+    local max_candidates = clamp_int(uci:get("pwsentinel", "main", "max_nodes_to_test"), 1, 20, 5)
     local iface = uci:get("pwsentinel", "main", "direct_interface") or "wan"
     local use_dom = uci:get("pwsentinel", "main", "use_domestic_as_primary") or "0"
+
+    local force_auto, quiet = false, false
+    for i = 2, #arg do
+        if arg[i] == "--auto" then
+            force_auto = true
+        elseif arg[i] == "--quiet" then
+            quiet = true
+        else
+            io.stderr:write("Unknown check option: " .. tostring(arg[i]) .. "\n")
+            os.exit(1)
+        end
+    end
 
     print("================================================================================")
     print("          PASSWALL-SENTINEL: FULL ISOLATED BENCHMARK & AUDIT                    ")
@@ -61,14 +62,14 @@ if action == "check" then
     print("All tests run strictly via DIRECT WAN traffic. Zero impact on active session.\n")
 
     print("--- [1/2] BENCHMARKING PASSWALL 2 NODES (LATENCY, JITTER & TTFB) ---")
-    local node_res, err = node_bench.run({ iface = iface, max_candidates = max_candidates })
+    local node_res, err = node_bench.run({ iface = iface, max_candidates = max_candidates, quiet = quiet })
     if not node_res then
         print("Node benchmark error: " .. tostring(err))
         os.exit(1)
     end
 
     print("\n--- [2/2] BENCHMARKING 50 DIRECT DNS PROVIDERS ---")
-    local dns_res = dns_bench.run({ iface = iface, allow_domestic_as_primary = (use_dom == "1") })
+    local dns_res = dns_bench.run({ iface = iface, allow_domestic_as_primary = (use_dom == "1"), quiet = quiet })
 
     print("\n================================================================================")
     print("                           BENCHMARK SUMMARY                                    ")
@@ -111,11 +112,7 @@ if action == "check" then
         dns = dns_res.results or {}
     }
 
-    local f = io.open(BENCHMARK_JSON, "w")
-    if f then
-        f:write(to_json(full_report))
-        f:close()
-    end
+    json_mod.write_file(BENCHMARK_JSON, full_report)
 
     -- Save latest recommendation in UCI state (Primary DNS is strictly international)
     if node_res.best_node then
@@ -128,11 +125,33 @@ if action == "check" then
     end
     if dns_res.best_direct then
         uci:set("pwsentinel", "main", "best_direct_dns", dns_res.best_direct.ip)
+        local vd = verified_direct_dns(dns_res.best_direct)
+        uci:set("pwsentinel", "main", "best_direct_dns_protocol", vd and vd.protocol or "")
     end
     uci:set("pwsentinel", "main", "last_run_time", os.date("%Y-%m-%d %H:%M:%S"))
     uci:commit("pwsentinel")
 
-    -- Immediate quality reading of the ACTIVE path (success rate, not one probe).
+    -- Check auto-apply
+    local apply_ok = true
+    if force_auto or auto_apply == "1" then
+        print("\n[Auto-Apply Active] Applying recommendations to PassWall 2...")
+        if node_res.best_node then
+            local doh_url = dns_res.best_doh and dns_res.best_doh.doh
+            local doh_ip = dns_res.best_doh and dns_res.best_doh.ip
+            local ok, msg = apply_mod.apply(
+                node_res.best_node.id, doh_url, doh_ip,
+                verified_direct_dns(dns_res.best_direct))
+            apply_ok = ok == true
+            if not apply_ok then
+                print("[Auto-Apply] " .. tostring(msg))
+            end
+        end
+    else
+        print("\n[Manual Mode] Recommendations saved. To apply, run: pwsentinel apply")
+    end
+
+    -- Quality reading of the ACTIVE path last, so it describes the node that is
+    -- active when check exits (after an auto-apply, that is the new node).
     local health_mod = require("pwsentinel.health")
     local hres = health_mod.run({ quiet = true })
     if hres and hres.payload then
@@ -140,19 +159,7 @@ if action == "check" then
             hres.rate or 0, hres.verdict or "?"))
     end
 
-    -- Check auto-apply
-    local force_auto = (opt == "--auto")
-    if force_auto or auto_apply == "1" then
-        print("\n[Auto-Apply Active] Applying recommendations to PassWall 2...")
-        if node_res.best_node then
-            local doh_url = dns_res.best_doh and dns_res.best_doh.doh
-            local doh_ip = dns_res.best_doh and dns_res.best_doh.ip
-            local direct_ip = dns_res.best_direct and dns_res.best_direct.ip
-            apply_mod.apply(node_res.best_node.id, doh_url, doh_ip, direct_ip)
-        end
-    else
-        print("\n[Manual Mode] Recommendations saved. To apply, run: pwsentinel apply")
-    end
+    if not apply_ok then os.exit(1) end
 
 elseif action == "status" then
     local current_node = uci:get("passwall2", "rulenode", "default_node") or "None"
@@ -186,13 +193,18 @@ elseif action == "apply" then
     local doh_url = uci:get("pwsentinel", "main", "best_doh_url")
     local doh_ip = uci:get("pwsentinel", "main", "best_doh_ip")
     local direct_ip = uci:get("pwsentinel", "main", "best_direct_dns")
+    local direct_proto = uci:get("pwsentinel", "main", "best_direct_dns_protocol") or ""
+    local direct_dns = nil
+    if direct_proto == "udp" and direct_ip and direct_ip ~= "" then
+        direct_dns = { ip = direct_ip, protocol = direct_proto }
+    end
 
     if not node_id or node_id == "" then
         print("Error: No recommended node found. Run 'pwsentinel check' first.")
         os.exit(1)
     end
 
-    local ok, msg = apply_mod.apply(node_id, doh_url, doh_ip, direct_ip)
+    local ok, msg = apply_mod.apply(node_id, doh_url, doh_ip, direct_dns)
     if not ok then os.exit(1) end
 
     -- Refresh the quality card immediately: otherwise the dashboard keeps
@@ -206,12 +218,28 @@ elseif action == "apply" then
 elseif action == "failsafe" then
     os.execute("/usr/share/pwsentinel/failsafe.sh")
 
+elseif action == "rollback" then
+    local ok = apply_mod.restore_backup()
+    if ok then
+        print("Successfully rolled back PassWall 2 to previous snapshot.")
+    else
+        print("Error: No backup snapshot found to rollback.")
+        os.exit(1)
+    end
+
 elseif action == "test-nodes" then
-    node_bench.run()
+    local iface = uci:get("pwsentinel", "main", "direct_interface") or "wan"
+    local max_candidates = clamp_int(uci:get("pwsentinel", "main", "max_nodes_to_test"), 1, 20, 5)
+    local res, err = node_bench.run({ iface = iface, max_candidates = max_candidates })
+    if not res then
+        print("Node benchmark error: " .. tostring(err))
+        os.exit(1)
+    end
 
 elseif action == "test-dns" then
     local use_dom = uci:get("pwsentinel", "main", "use_domestic_as_primary") or "0"
-    dns_bench.run({ allow_domestic_as_primary = (use_dom == "1") })
+    local iface = uci:get("pwsentinel", "main", "direct_interface") or "wan"
+    dns_bench.run({ iface = iface, allow_domestic_as_primary = (use_dom == "1") })
 
 elseif action == "health" then
     -- Active quality sampling of the live tunnel (read-only unless --failover).
@@ -219,11 +247,19 @@ elseif action == "health" then
     for i = 2, #arg do
         if arg[i] == "--json" then hopts.json = true
         elseif arg[i] == "--quiet" then hopts.quiet = true
-        elseif arg[i] == "--failover" then hopts.failover = true end
+        elseif arg[i] == "--failover" then hopts.failover = true
+        else
+            io.stderr:write("Unknown health option: " .. tostring(arg[i]) .. "\n")
+            os.exit(1)
+        end
     end
     local health = require("pwsentinel.health")
     local res = health.run(hopts)
     if not res then os.exit(1) end
-    if res.skipped then os.exit(0) end
+    if res.skipped then os.exit(75) end
     os.exit(res.code or 0)
+
+else
+    io.stderr:write("Unknown action: " .. tostring(action) .. " (try: pwsentinel version)\n")
+    os.exit(1)
 end

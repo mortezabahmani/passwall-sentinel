@@ -40,44 +40,67 @@ return view.extend({
 			}
 		}
 
-		// Active-path quality card (rate over a sliding window, not one probe)
-		var quality_html = '';
-		if (health_data && health_data.verdict) {
-			var hv = health_data.verdict;
+		// Escape anything that comes from UCI/JSON before it reaches rawhtml.
+		// Node remarks originate from third-party subscriptions, so treat every
+		// interpolated value as untrusted text, never as markup.
+		function esc(v) {
+			return String(v == null ? '' : v).replace(/[&<>"']/g, function(c) {
+				return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+			});
+		}
+
+		function hnum(v) {
+			var n = Number(v);
+			return isFinite(n) ? n : 0;
+		}
+
+		// Active-path quality card (rate over a sliding window, not one probe).
+		// Built by a function so the 30s poll below can re-render just this card
+		// when a new cron sample lands, without reloading the whole form.
+		function buildQualityHtml(hd) {
+			if (!hd || !hd.verdict) {
+				return '<div class="alert-message" style="margin-bottom:16px;">' +
+					_('No quality sample yet. Click <strong>🩺 Health Check</strong> to measure the real success rate of the active tunnel.') +
+					'</div>';
+			}
+
+			var hv = String(hd.verdict);
 			var vcolor = (hv === 'HEALTHY') ? '#28a745' :
 				((hv === 'DEGRADED') ? '#ffc107' : ((hv === 'LINK_DOWN') ? '#6c757d' : '#dc3545'));
-			var hrate = health_data.success_rate || 0;
+			var hrate = Math.max(0, Math.min(100, hnum(hd.success_rate)));
+			var th = hd.thresholds || {};
+			var healthyPct = isFinite(Number(th.healthy)) ? Number(th.healthy) : 80;
+			var degradePct = isFinite(Number(th.degraded)) ? Number(th.degraded) : 50;
 
 			var spark = '';
-			var hist = health_data.history || [];
+			var hist = hd.history || [];
 			for (var hi = 0; hi < hist.length; hi++) {
-				var hr = hist[hi].rate || 0;
-				var hc = (hr >= 85) ? '#28a745' : ((hr >= 50) ? '#ffc107' : '#dc3545');
-				spark += '<span title="' + hist[hi].time + ' — ' + hr + '%" style="display:inline-block;width:7px;height:' +
+				var hr = Math.max(0, Math.min(100, hnum(hist[hi].rate)));
+				var hc = (hr >= healthyPct) ? '#28a745' : ((hr >= degradePct) ? '#ffc107' : '#dc3545');
+				spark += '<span title="' + esc(hist[hi].time) + ' — ' + hr + '%" style="display:inline-block;width:7px;height:' +
 					Math.max(3, Math.round(hr / 2)) + 'px;background:' + hc +
 					';margin-right:2px;border-radius:1px;vertical-align:bottom;"></span>';
 			}
 
-			var errs = health_data.errors || {};
+			var errs = hd.errors || {};
 			var err_txt = [];
-			for (var ek in errs) { err_txt.push(ek + ' ×' + errs[ek]); }
+			for (var ek in errs) { err_txt.push(esc(ek) + ' ×' + esc(errs[ek])); }
 
-			var link = health_data.link || {};
-			var hnode = health_data.node || {};
+			var link = hd.link || {};
+			var hnode = hd.node || {};
 			var curn = uci.get('passwall2', 'rulenode', 'default_node') || 'None';
 			var stale = hnode.id && curn && hnode.id !== curn;
-			var node_line = _('sampled on ') + (hnode.name || hnode.id || '?') +
-				(stale ? ' — ⚠ ' + _('not the active node') + ' (' + curn + '), ' + _('re-run Health Check') : '');
+			var node_line = _('sampled on ') + esc(hnode.name || hnode.id || '?') +
+				(stale ? ' — ⚠ ' + _('not the active node') + ' (' + esc(curn) + '), ' + _('re-run Health Check') : '');
 
-			quality_html =
-				'<div style="background:#fff; border:2px solid ' + vcolor + '; border-radius:8px; padding:14px 16px; margin-bottom:16px;">' +
+			return '<div style="background:#fff; border:2px solid ' + vcolor + '; border-radius:8px; padding:14px 16px; margin-bottom:16px;">' +
 					'<div style="display:flex; align-items:center; gap:18px; flex-wrap:wrap;">' +
 						'<div style="font-size:2.0em; font-weight:bold; color:' + vcolor + '; line-height:1;">' +
 							hrate + '<small style="font-size:0.4em;">%</small></div>' +
 						'<div>' +
-							'<div style="font-weight:bold; color:' + vcolor + '; font-size:0.95em;">' + hv + '</div>' +
-							'<small style="color:#6c757d;">' + (health_data.success || 0) + '/' + (health_data.probe_count || 0) +
-								' probes ok · streak ' + (health_data.consecutive_failures || 0) + ' · ' + (health_data.timestamp || '') + '</small><br>' +
+							'<div style="font-weight:bold; color:' + vcolor + '; font-size:0.95em;">' + esc(hv) + '</div>' +
+							'<small style="color:#6c757d;">' + hnum(hd.success) + '/' + hnum(hd.probe_count) +
+								' probes ok · streak ' + hnum(hd.consecutive_failures) + ' · ' + esc(hd.timestamp || '') + '</small><br>' +
 							'<small style="color:' + (stale ? '#dc3545' : '#adb5bd') + ';">' + node_line + '</small>' +
 						'</div>' +
 						'<div style="margin-left:auto; text-align:right;">' +
@@ -90,11 +113,9 @@ return view.extend({
 					'<div style="margin-top:10px;">' + spark +
 						' <small style="color:#adb5bd; margin-left:6px;">last ' + hist.length + ' samples</small></div>' +
 				'</div>';
-		} else {
-			quality_html = '<div class="alert-message" style="margin-bottom:16px;">' +
-				_('No quality sample yet. Click <strong>🩺 Health Check</strong> to measure the real success rate of the active tunnel.') +
-				'</div>';
 		}
+
+		var quality_html = '<div id="pws-quality">' + buildQualityHtml(health_data) + '</div>';
 
 		// Current State from PassWall 2 UCI
 		var current_node_id = uci.get('passwall2', 'rulenode', 'default_node') || 'None';
@@ -118,7 +139,7 @@ return view.extend({
 		var auto_apply = (uci.get('pwsentinel', 'main', 'auto_apply') === '1');
 
 		var m = new form.Map('pwsentinel', _('PassWall Sentinel'),
-			_('Intelligent automated optimizer and failsafe watchdog for PassWall 2. Periodically tests nodes and DNS servers through isolated WAN to select the fastest, lowest-jitter configuration.'));
+			_('Tests PassWall 2 nodes and DNS from the WAN interface, measures the active tunnel, and applies changes only with a backup and rollback.'));
 
 		var s = m.section(form.NamedSection, 'main', 'settings');
 		s.anonymous = true;
@@ -141,23 +162,23 @@ return view.extend({
 				'<div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:16px;">' +
 					'<div>' +
 						'<strong>Active PassWall 2 Node:</strong><br>' +
-						'<span style="font-size:1.1em; color:#007bff; font-weight:bold;">' + current_node_name + '</span><br>' +
-						'<small style="color:#6c757d;">ID: ' + current_node_id + '</small>' +
+						'<span style="font-size:1.1em; color:#007bff; font-weight:bold;">' + esc(current_node_name) + '</span><br>' +
+						'<small style="color:#6c757d;">ID: ' + esc(current_node_id) + '</small>' +
 					'</div>' +
 					'<div>' +
 						'<strong>Active Remote DoH DNS:</strong><br>' +
-						'<span style="font-size:1.0em; color:#17a2b8; font-weight:bold;">' + current_doh + '</span><br>' +
+						'<span style="font-size:1.0em; color:#17a2b8; font-weight:bold;">' + esc(current_doh) + '</span><br>' +
 						'<small style="color:#6c757d;">Protection Mode: ' + badge_auto + '</small>' +
 					'</div>' +
 					'<div>' +
 						'<strong>Latest Benchmark Winner:</strong><br>' +
-						'<span style="font-size:1.1em; color:#28a745; font-weight:bold;">' + best_node_name + '</span><br>' +
-						'<small style="color:#6c757d;">Proposed DoH: ' + best_doh + '</small>' +
+						'<span style="font-size:1.1em; color:#28a745; font-weight:bold;">' + esc(best_node_name) + '</span><br>' +
+						'<small style="color:#6c757d;">Proposed DoH: ' + esc(best_doh) + '</small>' +
 					'</div>' +
 					'<div>' +
 						'<strong>Last Check Time:</strong><br>' +
-						'<span style="font-size:1.0em; color:#495057;">' + last_run + '</span><br>' +
-						'<small style="color:#6c757d;">Direct International DNS: ' + best_direct + '</small>' +
+						'<span style="font-size:1.0em; color:#495057;">' + esc(last_run) + '</span><br>' +
+						'<small style="color:#6c757d;">Direct International DNS: ' + esc(best_direct) + '</small>' +
 					'</div>' +
 				'</div>' +
 			'</div>';
@@ -214,15 +235,15 @@ return view.extend({
 
 					var status_badge = (n.status === 'OK') ? '<span style="color:#28a745;font-weight:bold;">✔ OK</span>' :
 						((n.status === 'TCP_ONLY') ? '<span style="color:#17a2b8;font-weight:bold;">⚡ TCP Reachable</span>' :
-						'<span style="color:#dc3545;font-weight:bold;">✖ ' + (n.status || 'FAIL') + '</span>');
+						'<span style="color:#dc3545;font-weight:bold;">✖ ' + esc(n.status || 'FAIL') + '</span>');
 
 					html += '<tr class="tr cbi-section-table-row" style="' + row_style + '">' +
 						'<td class="td">' + badge + '</td>' +
-						'<td class="td"><strong>' + (n.remarks || 'Unknown') + '</strong><br><small style="color:#888;">ID: ' + n.id + '</small></td>' +
-						'<td class="td">' + (n.protocol || '-') + ' / ' + (n.transport || 'raw') + '</td>' +
+						'<td class="td"><strong>' + esc(n.remarks || 'Unknown') + '</strong><br><small style="color:#888;">ID: ' + esc(n.id) + '</small></td>' +
+						'<td class="td">' + esc(n.protocol || '-') + ' / ' + esc(n.transport || 'raw') + '</td>' +
 						'<td class="td">' + (typeof(n.tcp_rtt) === 'number' ? n.tcp_rtt.toFixed(1) + ' ms' : 'N/A') + '</td>' +
 						'<td class="td">' + (typeof(n.jitter) === 'number' ? n.jitter.toFixed(1) + ' ms' : '< 1 ms') + '</td>' +
-						'<td class="td">' + (typeof(n.ttfb) === 'number' ? n.ttfb.toFixed(1) + ' ms' : (n.ttfb || 'N/A')) + '</td>' +
+						'<td class="td">' + (typeof(n.ttfb) === 'number' ? n.ttfb.toFixed(1) + ' ms' : esc(n.ttfb || 'N/A')) + '</td>' +
 						'<td class="td">' + (typeof(n.score) === 'number' ? n.score.toFixed(1) : 'N/A') + '</td>' +
 						'<td class="td">' + status_badge + '</td>' +
 					'</tr>';
@@ -311,15 +332,15 @@ return view.extend({
 				} else if (d.udp_status === 'OK' && typeof(d.udp_time) === 'number') {
 					udp_str = '<span style="color:#28a745;">' + d.udp_time.toFixed(1) + ' ms</span>';
 				} else {
-					udp_str = '<span style="color:#6c757d;">' + (d.udp_status || 'TIMEOUT') + '</span>';
+					udp_str = '<span style="color:#6c757d;">' + esc(d.udp_status || 'TIMEOUT') + '</span>';
 				}
 
-				var tcp_str = d.tcp_status === 'OK' && typeof(d.tcp_time) === 'number' ? d.tcp_time.toFixed(1) + ' ms' : '<span style="color:#6c757d;">' + (d.tcp_status || 'FAIL') + '</span>';
-				var doh_str = d.doh_status === 'OK' && typeof(d.doh_time) === 'number' ? '<span style="color:#17a2b8;">' + d.doh_time.toFixed(1) + ' ms</span>' : '<span style="color:#6c757d;">' + (d.doh_status || 'N/A') + '</span>';
+				var tcp_str = d.tcp_status === 'OK' && typeof(d.tcp_time) === 'number' ? d.tcp_time.toFixed(1) + ' ms' : '<span style="color:#6c757d;">' + esc(d.tcp_status || 'FAIL') + '</span>';
+				var doh_str = d.doh_status === 'OK' && typeof(d.doh_time) === 'number' ? '<span style="color:#17a2b8;">' + d.doh_time.toFixed(1) + ' ms</span>' : '<span style="color:#6c757d;">' + esc(d.doh_status || 'N/A') + '</span>';
 
 				return '<tr class="tr cbi-section-table-row" style="' + d_style + '">' +
-					'<td class="td"><strong>' + d.name + '</strong></td>' +
-					'<td class="td"><code>' + d.ip + '</code></td>' +
+					'<td class="td"><strong>' + esc(d.name) + '</strong></td>' +
+					'<td class="td"><code>' + esc(d.ip) + '</code></td>' +
 					'<td class="td">' + udp_str + '</td>' +
 					'<td class="td">' + tcp_str + '</td>' +
 					'<td class="td">' + doh_str + '</td>' +
@@ -370,7 +391,7 @@ return view.extend({
 
 		// --- TAB 2: GENERAL SETTINGS ---
 		o = s.taboption('general', form.Flag, 'enabled', _('Enable Sentinel'), _('Enable the background scheduling and watchdog daemon'));
-		o.default = '1';
+		o.default = '0';
 		o.rmempty = false;
 
 		o = s.taboption('general', form.Flag, 'auto_apply', _('Auto-Apply Winners'), _('Automatically update PassWall 2 default_node and DNS without manual approval'));
@@ -395,17 +416,14 @@ return view.extend({
 		o.default = '5';
 
 		// --- TAB 3: FAILSAFE & ANTI-BRICK ---
-		o = s.taboption('failsafe', form.Flag, 'failsafe_enabled', _('Emergency Watchdog'), _('Automatically bypasses PassWall 2 if total connection loss is detected, preventing lockouts'));
+		o = s.taboption('failsafe', form.Flag, 'failsafe_enabled', _('Emergency Watchdog'), _('Rate-based watchdog. It only acts on a confirmed low success rate; the actual bypass is a separate opt-in below.'));
 		o.default = '1';
 		o.rmempty = false;
 
-		o = s.taboption('failsafe', form.Value, 'failsafe_loss_threshold', _('Failure Threshold'), _('Number of consecutive failed health checks before engaging emergency direct bypass'));
+		o = s.taboption('failsafe', form.Value, 'failsafe_loss_threshold', _('Failure Threshold'), _('Confirmed low-quality cycles before the optional temporary bypass engages'));
 		o.datatype = 'uinteger';
 		o.default = '3';
 
-		o = s.taboption('failsafe', form.Value, 'bypass_mark', _('Direct Socket Mark'), _('Firewall fwmark used to force 100% direct WAN routing'));
-		o.datatype = 'uinteger';
-		o.default = '255';
 
 		o = s.taboption('failsafe', form.Value, 'direct_interface', _('Direct Interface'), _('Physical WAN interface used for direct benchmarking'));
 		o.default = 'wan';
@@ -419,7 +437,7 @@ return view.extend({
 
 		// --- TAB 4: QUALITY & FAILOVER ---
 		o = s.taboption('quality', form.Value, 'health_probe_count', _('Probes per Cycle'),
-			_('HTTPS probes through the ACTIVE tunnel each cycle. Four probes already detect a 33% failure rate with high confidence.'));
+			_('HTTPS probes through the ACTIVE tunnel each cycle. The default of six makes the percentages meaningful (5/6, 4/6, ...).'));
 		o.datatype = 'range(2,12)';
 		o.default = '6';
 
@@ -444,8 +462,13 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('quality', form.Value, 'health_targets', _('Probe Targets'),
-			_('Comma separated HTTPS endpoints. A target that fails while others succeed is quarantined for one cycle instead of skewing the rate.'));
-		o.placeholder = 'https://www.gstatic.com/generate_204,https://www.apple.com/library/test/success.html';
+			_('Comma separated HTTPS endpoints. A target that fails two cycles in a row while others succeed is quarantined for 30 minutes instead of skewing the rate.'));
+		o.placeholder = 'https://cp.cloudflare.com/generate_204,https://www.google.com/generate_204,https://connectivitycheck.gstatic.com/generate_204';
+
+		o = s.taboption('quality', form.Value, 'health_history_size', _('History Size'),
+			_('How many quality samples to keep in the sliding history (at one sample every 2 minutes, 720 is one day).'));
+		o.datatype = 'range(24,10000)';
+		o.default = '720';
 
 		o = s.taboption('quality', form.Value, 'failsafe_recover_after', _('Bypass Recovery (minutes)'),
 			_('If the optional temporary bypass is used, this is when PassWall 2 is automatically re-enabled.'));
@@ -460,6 +483,32 @@ return view.extend({
 		// Attach Event Listeners to Buttons after render
 		var view_node = m.render();
 		view_node.then(function(node) {
+			function startQualityPoll() {
+				var el = document.querySelector('#pws-quality');
+				if (!el || el._pwsPollStarted) return;
+				el._pwsPollStarted = true;
+				var lastTs = (health_data && health_data.timestamp) ? health_data.timestamp : '';
+
+				var timer = setInterval(function() {
+					var cur = document.querySelector('#pws-quality');
+					if (!cur || !document.body.contains(cur)) {
+						clearInterval(timer);
+						return;
+					}
+					fs.read('/var/run/pwsentinel/health.json').catch(function() {
+						return fs.read('/tmp/run/pwsentinel/health.json');
+					}).then(function(raw) {
+						if (!raw || typeof(raw) !== 'string') return;
+						var hd = null;
+						try { hd = JSON.parse(raw); } catch(e) { return; }
+						if (!hd || !hd.verdict || hd.timestamp === lastTs) return;
+						lastTs = hd.timestamp;
+						var target = document.querySelector('#pws-quality');
+						if (target) target.innerHTML = buildQualityHtml(hd);
+					}).catch(function() {});
+				}, 30000);
+			}
+
 			function setupButtons(root) {
 				if (!root) return;
 				var btnBench = root.querySelector('#btn-run-bench');
@@ -594,7 +643,7 @@ return view.extend({
 									if (hTimer) clearInterval(hTimer);
 									return;
 								}
-								fs.read('/var/run/pwsentinel/health.log').then(function(logContent) {
+								fs.read('/var/run/pwsentinel/health.log').catch(function() { return fs.read('/tmp/run/pwsentinel/health.log'); }).then(function(logContent) {
 									if (logContent && typeof(logContent) === 'string') {
 										hOut.textContent = logContent.replace('=== __HEALTH_COMPLETE__ ===', '');
 										hOut.scrollTop = hOut.scrollHeight;
@@ -711,20 +760,86 @@ return view.extend({
 					btnRollback._sentinel_bound = true;
 					btnRollback.addEventListener('click', function(ev) {
 						ev.preventDefault();
-						if (!confirm(_('Are you sure you want to rollback PassWall 2 to the previous safety snapshot?'))) return;
-						fs.exec('/usr/bin/pwsentinel', ['rollback']).then(function(res) {
-							var msg = (res && res.stdout) ? res.stdout.trim() : _('Rollback executed successfully.');
-							ui.addNotification(null, E('p', msg), 'info');
-							setTimeout(function() { location.reload(); }, 1500);
+						if (!confirm(_('Are you sure you want to rollback PassWall 2 to the previous safety snapshot? A full restart takes ~40s.'))) return;
+
+						// Background rollback: a synchronous fs.exec would hit the
+						// 30s rpcd pipe timeout while PassWall 2 restarts.
+						var rOut = E('pre', {
+							'style': 'max-height:300px; overflow-y:auto; background:#181818; color:#38ef7d; padding:12px; border-radius:6px; font-size:0.85em; font-family:monospace; white-space:pre-wrap; margin-top:10px;'
+						}, _('Initiating background rollback...\n'));
+						var rStatus = E('p', { 'class': 'spinning' }, _('Restoring the previous snapshot and restarting PassWall 2...'));
+
+						ui.showModal(_('Rolling Back...'), [rStatus, rOut]);
+
+						fs.exec('/usr/bin/pwsentinel', ['start-rollback']).then(function(res) {
+							if (res && res.code !== 0) {
+								throw new Error(res.stderr || ('Command exited with code ' + res.code));
+							}
+
+							var rTimer = null;
+							var rCount = 0;
+							var rDone = false;
+
+							var rFinish = function(isSuccess) {
+								if (rDone) return;
+								rDone = true;
+								if (rTimer) clearInterval(rTimer);
+								rStatus.className = '';
+								rStatus.innerHTML = isSuccess ?
+									'<span style="color:#28a745; font-weight:bold;">✔ ' + _('Rollback completed.') + '</span>' :
+									'<span style="color:#dc3545; font-weight:bold;">✖ ' + _('Rollback failed; see log below.') + '</span>';
+								ui.showModal(_('Rollback Finished'), [
+									rStatus,
+									rOut,
+									E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
+										E('button', {
+											'class': 'btn btn-primary',
+											'click': function() { location.reload(); }
+										}, _('Refresh View'))
+									])
+								]);
+							};
+
+							var rPoll = function() {
+								rCount++;
+								if (!document.body.contains(rOut)) {
+									if (rTimer) clearInterval(rTimer);
+									return;
+								}
+								fs.read('/var/run/pwsentinel/rollback.log').catch(function() {
+									return fs.read('/tmp/run/pwsentinel/rollback.log');
+								}).then(function(logContent) {
+									if (logContent && typeof(logContent) === 'string') {
+										rOut.textContent = logContent.replace('=== __ROLLBACK_COMPLETE__ ===', '');
+										rOut.scrollTop = rOut.scrollHeight;
+										if (logContent.indexOf('__ROLLBACK_COMPLETE__') !== -1) {
+											rFinish(logContent.indexOf('Successfully rolled back') !== -1);
+											return;
+										}
+									}
+									if (rCount % 5 === 0 && rCount > 8) {
+										fs.exec('/usr/bin/pwsentinel', ['rollback-status']).then(function(statusRes) {
+											if (statusRes && statusRes.stdout && statusRes.stdout.trim() === 'IDLE') {
+												rFinish(true);
+											}
+										}).catch(function() {});
+									}
+								}).catch(function() {});
+							};
+
+							rTimer = setInterval(rPoll, 1000);
+							rPoll();
 						}).catch(function(err) {
-							ui.addNotification(null, E('p', _('Rollback failed: ') + (err.message || err)), 'error');
+							ui.addNotification(null, E('p', _('Failed to start rollback: ') + (err.message || err)), 'error');
+							ui.hideModal();
 						});
 					});
 				}
 			}
 
 			setupButtons(node);
-			setTimeout(function() { setupButtons(document); }, 200);
+			startQualityPoll();
+			setTimeout(function() { setupButtons(document); startQualityPoll(); }, 200);
 		});
 
 		return view_node;
@@ -732,7 +847,9 @@ return view.extend({
 
 	handleSaveApply: function(ev, mode) {
 		return this.super('handleSaveApply', [ev, mode]).then(function() {
-			fs.exec('/etc/init.d/pwsentinel', ['restart']);
+			return fs.exec('/etc/init.d/pwsentinel', ['restart']).catch(function(err) {
+				ui.addNotification(null, E('p', _('Settings saved, but reloading the scheduler failed: ') + (err.message || err)), 'error');
+			});
 		});
 	}
 });

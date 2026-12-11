@@ -61,11 +61,17 @@ end
 
 local function test_doh_direct(doh_url, iface)
     if not doh_url then return nil, "N/A" end
-    local if_flag = iface and string.format("--interface %s", iface) or ""
+    if type(doh_url) ~= "string" or doh_url:sub(1, 8) ~= "https://" or doh_url:find("[%s'\"]") then
+        return nil, "BAD_URL"
+    end
+    local if_flag = ""
+    if iface and tostring(iface):match("^[%w_%-%.]+$") then
+        if_flag = string.format("--interface %s", iface)
+    end
     local cmd = string.format("curl -s -w '%%{http_code}:%%{time_total}' -o /dev/null -H 'accept: application/dns-message' --connect-timeout 1 --max-time 1.5 %s '%s?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB' 2>/dev/null", if_flag, doh_url)
     local f = io.popen(cmd)
-    local out = f:read("*a") or ""
-    f:close()
+    local out = f and f:read("*a") or ""
+    if f then f:close() end
     local code, sec = out:match("(%d+):([%d%.]+)")
     if code == "200" then
         return tonumber(sec) * 1000, "OK"

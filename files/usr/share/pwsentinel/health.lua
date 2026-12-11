@@ -16,6 +16,7 @@
 -- AND pwsentinel.main.health_auto_failover='1'.
 
 local uci = require("uci").cursor()
+local json_mod = require("pwsentinel.json")
 
 local M = {}
 
@@ -57,10 +58,17 @@ local function read_file(path)
 end
 
 local function write_file(path, data)
-    local f = io.open(path, "w")
+    -- Atomic replace: a reader (LuCI polling health.json) never sees a
+    -- half-written file.
+    local tmp = path .. ".tmp"
+    local f = io.open(tmp, "w")
     if not f then return false end
     f:write(data)
     f:close()
+    if os.rename(tmp, path) ~= true then
+        os.remove(tmp)
+        return false
+    end
     return true
 end
 
@@ -79,53 +87,40 @@ local function split(s, sep)
     return out
 end
 
-local function json_escape(s)
-    s = tostring(s)
-    s = s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', "\\r"):gsub('\t', "\\t")
-    return s
-end
-
-local function to_json(val)
-    local t = type(val)
-    if t == "table" then
-        local is_array = true
-        for k, _ in pairs(val) do
-            if type(k) ~= "number" then is_array = false; break end
-        end
-        local parts = {}
-        if is_array then
-            for _, v in ipairs(val) do parts[#parts + 1] = to_json(v) end
-            return "[" .. table.concat(parts, ",") .. "]"
-        end
-        for k, v in pairs(val) do
-            parts[#parts + 1] = string.format('"%s":%s', json_escape(k), to_json(v))
-        end
-        return "{" .. table.concat(parts, ",") .. "}"
-    elseif t == "number" then
-        return tostring(val)
-    elseif t == "boolean" then
-        return val and "true" or "false"
-    elseif t == "string" then
-        return '"' .. json_escape(val) .. '"'
-    end
-    return "null"
-end
-
 -- ---------------------------------------------------------------------------
 -- lock (avoids two cron cycles / a UI run overlapping each other)
 -- ---------------------------------------------------------------------------
 
 local function pid_alive(pid)
-    local n = tonumber(pid)
+    local n = tonumber(tostring(pid or ""):match("^(%d+)"))
     if not n or n <= 0 then return false end
     return sh_ok(string.format("kill -0 %d 2>/dev/null", n))
 end
 
+local lock_token = nil
+
+local function self_pid()
+    local f = io.open("/proc/self/stat", "r")
+    if not f then return nil end
+    local line = f:read("*l") or ""
+    f:close()
+    return line:match("^(%d+)")
+end
+
 local function acquire_lock()
     sh_ok("mkdir -p " .. STATE_DIR)
+    local pid = self_pid()
+    lock_token = tostring(pid or "?") .. "-" .. tostring(os.time())
+
     if not sh_ok("mkdir " .. LOCK_DIR .. " 2>/dev/null") then
-        local pid = trim(read_file(LOCK_DIR .. "/pid") or "")
-        if pid_alive(pid) then
+        local holder = trim(read_file(LOCK_DIR .. "/pid") or "")
+        if not pid_alive(holder) then
+            -- The holder may have created the directory but not written its
+            -- pid yet. Give it a moment instead of deleting a live lock.
+            os.execute("sleep 1")
+            holder = trim(read_file(LOCK_DIR .. "/pid") or "")
+        end
+        if pid_alive(holder) or holder == "" then
             return false, "busy"
         end
         sh_ok("rm -rf " .. LOCK_DIR)
@@ -133,21 +128,19 @@ local function acquire_lock()
             return false, "busy"
         end
     end
-    -- write the pid exactly once, after it is known (avoids a window where a
-    -- timestamp could be mistaken for a pid by a concurrent run)
-    local pid = nil
-    local f = io.open("/proc/self/stat", "r")
-    if f then
-        local line = f:read("*l") or ""
-        f:close()
-        pid = line:match("^(%d+)")
-    end
-    write_file(LOCK_DIR .. "/pid", (pid or os.time()) .. "\n")
+
+    write_file(LOCK_DIR .. "/pid", (pid or os.time()) .. "\t" .. lock_token .. "\n")
     return true
 end
 
 local function release_lock()
-    sh_ok("rm -rf " .. LOCK_DIR)
+    -- Only remove the lock if it is still ours (it may have been re-acquired
+    -- by a successor after a steal).
+    local raw = read_file(LOCK_DIR .. "/pid") or ""
+    local token = raw:match("\t([^\n]+)")
+    if lock_token and token == lock_token then
+        sh_ok("rm -rf " .. LOCK_DIR)
+    end
 end
 
 -- ---------------------------------------------------------------------------
@@ -233,7 +226,7 @@ local function baseline()
     end
 
     local gw_ok = false
-    if gw ~= "" then
+    if gw:match("^%d+%.%d+%.%d+%.%d+$") then
         gw_ok = sh_ok(string.format("ping -c 2 -W 2 %s >/dev/null 2>&1", gw))
     end
 
@@ -244,11 +237,10 @@ local function baseline()
     local link_up
     if wan_state == "down" then
         link_up = false
-    elseif wan_state == "up" then
-        link_up = (gw == "") and inet_ok or gw_ok
     else
-        -- ubus unavailable: trust the gateway (or ICMP when the gateway is unknown)
-        link_up = (gw == "") and inet_ok or gw_ok
+        -- Either signal is enough: some CPE gateways do not answer ICMP, and
+        -- ubus can be unavailable. Only "both silent" means the link is down.
+        link_up = gw_ok or inet_ok
     end
 
     return {
@@ -328,16 +320,26 @@ local function pick_next_node(current_id)
     local raw = read_file(STATE_DIR .. "/latest_benchmark.json")
     if not raw then return nil, "no benchmark report" end
 
-    -- minimal scan: the report is machine generated, ids are plain words
-    local best
-    for block in raw:gmatch('{[^{}]-"id"%s*:%s*"([%w_%-]+)"[^{}]-}') do
-        if block ~= current_id then best = block end
+    -- The report is written by our own encoder, but Lua table iteration order
+    -- is not stable, so field order inside a node object varies between runs.
+    -- Extract id and status independently per object instead of assuming
+    -- "id" appears before "status". Only nodes that passed the deep test
+    -- (status OK) and still exist in PassWall 2 are eligible; falling back to
+    -- an untested node is how a failover lands on a worse node than the one
+    -- it is leaving.
+    local function field(obj, name)
+        return obj:match('"' .. name .. '"%s*:%s*"([^"]+)"')
     end
-    -- prefer nodes explicitly marked OK
-    for block in raw:gmatch('{[^{}]-"id"%s*:%s*"([%w_%-]+)"[^{}]-"status"%s*:%s*"OK"[^{}]-}') do
-        if block ~= current_id then return block, nil end
+
+    for obj in raw:gmatch("{[^{}]-}") do
+        local id = field(obj, "id")
+        local status = field(obj, "status")
+        if id and id ~= current_id and status == "OK"
+            and id:match("^[%w_%-]+$") and uci:get("passwall2", id, "remarks") then
+            return id, nil
+        end
     end
-    return best, nil
+    return nil, "no verified OK candidate in benchmark report"
 end
 
 local function sample(probe_count, targets, offset)
@@ -428,20 +430,38 @@ end
 -- main entry
 -- ---------------------------------------------------------------------------
 
+local function clamp_int(v, lo, hi, fallback)
+    local n = tonumber(v)
+    if not n then return fallback end
+    n = math.floor(n)
+    if n < lo then return lo end
+    if n > hi then return hi end
+    return n
+end
+
+local function valid_target(u)
+    if type(u) ~= "string" then return false end
+    if u:sub(1, 8) ~= "https://" or #u < 12 or #u > 300 then return false end
+    -- The URL is interpolated into a single-quoted shell argument by probe().
+    if u:find("[%s'\"`;$|<>\\]") then return false end
+    return true
+end
+
 function M.run(opts)
     opts = opts or {}
 
-    local probe_count = tonumber(uci:get("pwsentinel", "main", "health_probe_count")) or 6
-    local min_ok      = tonumber(uci:get("pwsentinel", "main", "health_min_success_pct")) or 80
-    local deg_ok      = tonumber(uci:get("pwsentinel", "main", "health_degrade_pct")) or 50
-    local hist_max    = tonumber(uci:get("pwsentinel", "main", "health_history_size")) or 720
+    local probe_count = clamp_int(uci:get("pwsentinel", "main", "health_probe_count"), 2, 12, 6)
+    local min_ok      = clamp_int(uci:get("pwsentinel", "main", "health_min_success_pct"), 50, 100, 80)
+    local deg_ok      = clamp_int(uci:get("pwsentinel", "main", "health_degrade_pct"), 1, 99, 50)
+    if deg_ok >= min_ok then deg_ok = min_ok - 1 end
+    local hist_max    = clamp_int(uci:get("pwsentinel", "main", "health_history_size"), 24, 10000, 720)
 
     local targets_raw = uci:get("pwsentinel", "main", "health_targets")
     local targets = {}
     if targets_raw and trim(targets_raw) ~= "" then
         for _, t in ipairs(split(targets_raw, ",")) do
             t = trim(t)
-            if t ~= "" then targets[#targets + 1] = t end
+            if valid_target(t) then targets[#targets + 1] = t end
         end
     end
     if #targets == 0 then targets = DEFAULT_TARGETS end
@@ -449,11 +469,11 @@ function M.run(opts)
     local locked, why = acquire_lock()
     if not locked then
         if opts.json then
-            print(to_json({ ok = false, skipped = true, reason = why or "busy" }))
+            print(json_mod.encode({ ok = false, skipped = true, reason = why or "busy" }))
         elseif not opts.quiet then
             print("health: another sampler run is in progress, skipping.")
         end
-        return { ok = false, skipped = true, code = 0 }
+        return { ok = false, skipped = true, code = 75 }
     end
 
     local node_id = uci:get("passwall2", "rulenode", "default_node") or "None"
@@ -466,10 +486,12 @@ function M.run(opts)
     local rate = total_n > 0 and math.floor((ok_n * 100) / total_n + 0.5) or 0
 
     local verdict
-    if not base.wan_up or not base.gateway_ok then
-        verdict = "LINK_DOWN"          -- the LTE/ISP side, not the node
-    elseif rate >= min_ok then
+    if rate >= min_ok then
         verdict = "HEALTHY"
+    elseif not base.wan_up then
+        -- Only blame the link when probes also failed: a high success rate
+        -- through the tunnel is stronger evidence than a silent ICMP gateway.
+        verdict = "LINK_DOWN"
     elseif rate >= deg_ok then
         verdict = "DEGRADED"
     else
@@ -522,8 +544,6 @@ function M.run(opts)
         history = recent
     }
 
-    write_file(HEALTH_JSON, to_json(payload) .. "\n")
-
     local code = 0
     if verdict == "DEGRADED" then code = 2
     elseif verdict == "BROKEN" then code = 3
@@ -531,7 +551,7 @@ function M.run(opts)
 
     -- Optional automatic failover: explicit request and explicit config gate.
     local auto_ok = (uci:get("pwsentinel", "main", "health_auto_failover") or "0") == "1"
-    local confirm = tonumber(uci:get("pwsentinel", "main", "health_confirm_cycles")) or 2
+    local confirm = clamp_int(uci:get("pwsentinel", "main", "health_confirm_cycles"), 1, 10, 2)
     local did_failover = false
 
     -- Cooldown after a failed failover, so a genuinely dead upstream cannot make
@@ -540,7 +560,7 @@ function M.run(opts)
     local cooldown_until = tonumber(trim(read_file(cooldown_file) or "0")) or 0
 
     if opts.failover and auto_ok and (verdict == "BROKEN" or verdict == "DEGRADED")
-       and streak >= confirm and base.wan_up and base.gateway_ok
+       and streak >= confirm and base.wan_up
        and os.time() >= cooldown_until then
         local apply_mod = require("pwsentinel.apply")
         local next_id, err = pick_next_node(node_id)
@@ -550,29 +570,67 @@ function M.run(opts)
                     "[health] quality %d%% (%s) on %s -> switching to %s",
                     rate, verdict, node_id, next_id))
             end
-            apply_mod.apply(next_id, nil, nil, nil)
-            -- re-sample on the new path to decide whether to keep it
-            local s2, ok2, tot2 = sample(probe_count, targets, #history + 1)
-            local rate2 = tot2 > 0 and math.floor((ok2 * 100) / tot2 + 0.5) or 0
-            if rate2 < min_ok then
+            local applied, apply_msg = apply_mod.apply(next_id, nil, nil, nil)
+            if not applied then
                 if not opts.json then
-                    print(string.format("[health] new path only %d%% -> rolling back", rate2))
+                    print("[health] failover apply failed: " .. tostring(apply_msg))
                 end
-                apply_mod.restore_backup()
+                payload.failover_attempt = { from = node_id, to = next_id, applied = false, message = tostring(apply_msg) }
                 write_file(cooldown_file, tostring(os.time() + 1800) .. "\n")
             else
-                did_failover = true
-                payload.failover = { from = node_id, to = next_id, rate_after = rate2 }
-                code = 0
-                write_file(cooldown_file, "0\n")
+                -- re-sample on the new path to decide whether to keep it
+                local s2, ok2, tot2 = sample(probe_count, targets, #history + 1)
+                local rate2 = tot2 > 0 and math.floor((ok2 * 100) / tot2 + 0.5) or 0
+                if rate2 < min_ok then
+                    if not opts.json then
+                        print(string.format("[health] new path only %d%% -> rolling back", rate2))
+                    end
+                    apply_mod.restore_backup()
+                    payload.failover_attempt = { from = node_id, to = next_id, rate_after = rate2, rolled_back = true }
+                    write_file(cooldown_file, tostring(os.time() + 1800) .. "\n")
+                else
+                    did_failover = true
+                    local next_name = uci:get("passwall2", next_id, "remarks") or next_id
+                    local errs2 = {}
+                    for _, s in ipairs(s2) do
+                        if not s.ok then errs2[s.state] = (errs2[s.state] or 0) + 1 end
+                    end
+                    payload.failover = { from = node_id, to = next_id, rate_after = rate2 }
+                    payload.node = { id = next_id, name = next_name }
+                    payload.success = ok2
+                    payload.probe_count = tot2
+                    payload.success_rate = rate2
+                    payload.verdict = rate2 >= min_ok and "HEALTHY" or (rate2 >= deg_ok and "DEGRADED" or "BROKEN")
+                    payload.consecutive_failures = 0
+                    payload.errors = errs2
+                    payload.samples = s2
+                    streak = 0
+                    write_file(STREAK_FILE, "0\n")
+                    history[#history + 1] = {
+                        time = os.date("%Y-%m-%d %H:%M:%S"), ok = ok2, total = tot2,
+                        rate = rate2, verdict = payload.verdict, node = next_id
+                    }
+                    save_history(history, hist_max)
+                    local recent2 = {}
+                    for i = math.max(1, #history - 19), #history do
+                        recent2[#recent2 + 1] = history[i]
+                    end
+                    payload.history = recent2
+                    code = 0
+                    write_file(cooldown_file, "0\n")
+                end
             end
         elseif not opts.json then
             print("[health] failover skipped: " .. tostring(err))
         end
     end
 
+    -- Persist after any failover, so the UI card describes the path that is
+    -- active now rather than the node we just switched away from.
+    json_mod.write_file(HEALTH_JSON, payload)
+
     if opts.json then
-        print(to_json(payload))
+        print(json_mod.encode(payload))
     elseif not opts.quiet then
         print("--- PASSWALL SENTINEL: ACTIVE PATH QUALITY ---")
         print(string.format("Node:        %s (%s)", node_name, node_id))
@@ -602,12 +660,6 @@ function M.run(opts)
 
     release_lock()
     return { code = code, verdict = verdict, rate = rate, failover = did_failover, payload = payload }
-end
-
-function M.latest()
-    local raw = read_file(HEALTH_JSON)
-    if not raw then return nil end
-    return raw
 end
 
 return M

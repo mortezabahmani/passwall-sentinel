@@ -14,7 +14,34 @@
 
 STATE_DIR="/var/run/pwsentinel"
 STREAK_FILE="${STATE_DIR}/health_streak"
+LOCK_DIR="${STATE_DIR}/failsafe.lock"
+BYPASS_MARKER="/etc/config/.pwsentinel_bypass"
 mkdir -p "${STATE_DIR}"
+
+# One watchdog cycle at a time. A failover cycle can take over a minute, and
+# the shortest cron interval is also one minute; without a lock two cycles
+# could both bypass PassWall 2 and arm competing recovery timers.
+if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+    holder=$(cat "${LOCK_DIR}/pid" 2>/dev/null)
+    if [ -n "${holder}" ] && kill -0 "${holder}" 2>/dev/null; then
+        exit 0
+    fi
+    if [ -z "${holder}" ]; then
+        # Just-created lock whose pid is not written yet: treat as busy.
+        exit 0
+    fi
+    rm -rf "${LOCK_DIR}"
+    mkdir "${LOCK_DIR}" 2>/dev/null || exit 0
+fi
+echo "$$" > "${LOCK_DIR}/pid"
+trap 'rm -rf "${LOCK_DIR}"' EXIT INT TERM
+
+num_or() {
+    case "$1" in
+        ''|*[!0-9]*) echo "$2" ;;
+        *) echo "$1" ;;
+    esac
+}
 
 ENABLED=$(uci -q get pwsentinel.main.failsafe_enabled || echo "1")
 [ "$ENABLED" = "0" ] && exit 0
@@ -32,13 +59,22 @@ done
 
 # Be a no-op if PassWall 2 is already intentionally off.
 PW_ENABLED=$(uci -q get passwall2.@global[0].enabled || echo "1")
-[ "$PW_ENABLED" = "0" ] && exit 0
+if [ "$PW_ENABLED" = "0" ]; then
+    if [ -f "${BYPASS_MARKER}" ]; then
+        logger -t pwsentinel "PassWall 2 is in an emergency bypass; the recovery timer / service start will re-enable it."
+    fi
+    exit 0
+fi
 
-THRESHOLD=$(uci -q get pwsentinel.main.failsafe_loss_threshold || echo "3")
-CONFIRM=$(uci -q get pwsentinel.main.health_confirm_cycles || echo "2")
+THRESHOLD=$(num_or "$(uci -q get pwsentinel.main.failsafe_loss_threshold)" 3)
+CONFIRM=$(num_or "$(uci -q get pwsentinel.main.health_confirm_cycles)" 2)
 AUTO_FAILOVER=$(uci -q get pwsentinel.main.health_auto_failover || echo "0")
 EMERGENCY=$(uci -q get pwsentinel.main.failsafe_emergency_disable || echo "0")
-RECOVER_MIN=$(uci -q get pwsentinel.main.failsafe_recover_after || echo "15")
+RECOVER_MIN=$(num_or "$(uci -q get pwsentinel.main.failsafe_recover_after)" 15)
+[ "${THRESHOLD}" -lt 1 ] && THRESHOLD=1
+[ "${CONFIRM}" -lt 1 ] && CONFIRM=1
+[ "${RECOVER_MIN}" -lt 1 ] && RECOVER_MIN=1
+[ "${RECOVER_MIN}" -gt 120 ] && RECOVER_MIN=120
 
 logger -t pwsentinel "Sampling active path quality..."
 
@@ -50,8 +86,12 @@ case "$RC" in
         # HEALTHY: health.lua already reset the streak.
         exit 0
         ;;
+    75)
+        logger -t pwsentinel "Quality sampler skipped: another run holds the lock; no action."
+        exit 0
+        ;;
     4)
-        logger -t pwsentinel "LINK_DOWN: LTE/WAN link or gateway unreachable - not a node fault, no action."
+        logger -t pwsentinel "LINK_DOWN: WAN/gateway unreachable and probes failing - not a node fault, no action."
         exit 0
         ;;
     2|3)
@@ -62,8 +102,7 @@ case "$RC" in
         ;;
 esac
 
-STREAK=$(cat "$STREAK_FILE" 2>/dev/null || echo "0")
-[ -z "$STREAK" ] && STREAK=0
+STREAK=$(num_or "$(cat "$STREAK_FILE" 2>/dev/null)" 0)
 
 if [ "$RC" = "3" ]; then
     logger -t pwsentinel "BROKEN: proxy path mostly failing (streak=${STREAK}/${CONFIRM})."
@@ -74,11 +113,16 @@ fi
 # --- Stage 1: controlled failover (opt-in) ---
 if [ "$STREAK" -ge "$CONFIRM" ] && [ "$AUTO_FAILOVER" = "1" ]; then
     logger -t pwsentinel "Attempting controlled failover to the next healthy candidate..."
-    if /usr/bin/pwsentinel health --failover --quiet; then
+    /usr/bin/pwsentinel health --failover --quiet
+    FRC=$?
+    if [ "$FRC" = "0" ]; then
         logger -t pwsentinel "Failover finished; path re-verified healthy."
         exit 0
+    elif [ "$FRC" = "75" ]; then
+        logger -t pwsentinel "Failover skipped: sampler lock busy; no action."
+        exit 0
     fi
-    logger -t pwsentinel "Failover did not improve quality; previous config restored."
+    logger -t pwsentinel "Failover did not improve quality (rc=${FRC}); previous config restored where applicable."
 fi
 
 # --- Stage 2: temporary bypass (opt-in, always reversible) ---
@@ -88,6 +132,11 @@ fi
 
 logger -t pwsentinel "EMERGENCY: threshold ${THRESHOLD} reached. Temporarily bypassing PassWall 2 for ${RECOVER_MIN}m."
 
+# Persistent marker: if the router reboots during the bypass window, the
+# detached timer dies with it. /etc/init.d/pwsentinel checks this marker on
+# start and re-enables PassWall 2, so the bypass can never outlive a reboot.
+printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${RECOVER_MIN}" > "${BYPASS_MARKER}" 2>/dev/null
+
 uci set passwall2.@global[0].enabled='0'
 uci commit passwall2
 /etc/init.d/passwall2 reload >/dev/null 2>&1
@@ -96,6 +145,7 @@ echo "bypassed at $(date)" > "${STATE_DIR}/failsafe_triggered"
 
 # Guaranteed recovery: a detached timer always restores proxying.
 (
+    trap - EXIT INT TERM
     sleep $((RECOVER_MIN * 60))
     if [ "$(uci -q get passwall2.@global[0].enabled)" = "0" ]; then
         uci set passwall2.@global[0].enabled='1'
@@ -103,7 +153,7 @@ echo "bypassed at $(date)" > "${STATE_DIR}/failsafe_triggered"
         /etc/init.d/passwall2 reload >/dev/null 2>&1
         logger -t pwsentinel "Recovery timer: PassWall 2 re-enabled after ${RECOVER_MIN}m bypass."
     fi
-    rm -f "${STATE_DIR}/failsafe_triggered"
+    rm -f "${STATE_DIR}/failsafe_triggered" "${BYPASS_MARKER}"
 ) </dev/null >/dev/null 2>&1 &
 
 logger -t pwsentinel "Emergency bypass active; re-enable armed for ${RECOVER_MIN}m."

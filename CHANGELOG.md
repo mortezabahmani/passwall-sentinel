@@ -4,6 +4,40 @@ All notable engineering changes, bug fixes, and architectural improvements to **
 
 ---
 
+## [1.1.1] — 2026-12-11 (Correctness audit fixes & documentation rewrite)
+
+Found by a full read-through of the code after the 1.1.0 field report ("quality stuck at 75%"). Fixes are ordered by blast radius; nothing here changes a working PassWall 2 configuration by itself — scheduling and automatic actions stay opt-in, and a fresh install now ships with `enabled='0'`.
+
+### Fixed
+- **Failover could pick the worst node in the report (`health.lua`):** `pick_next_node` scanned for `"id"` … `"status":"OK"` in that order, but Lua `pairs()` order varies, so the pattern often never matched and the fallback returned the *last* id in the file. It now extracts both fields per object, requires `status="OK"`, and requires the node to still exist in PassWall 2 UCI.
+- **Emergency bypass could outlive a reboot forever (`failsafe.sh`, `init.d`):** the bypass disabled PassWall 2 in persistent UCI, but its only recovery was a detached timer in tmpfs — a reboot inside the window left PassWall 2 off permanently, and the watchdog then no-opped on "already off". The bypass now writes `/etc/config/.pwsentinel_bypass` first; the init script re-enables PassWall 2 on start when it finds the marker.
+- **Snapshot vanished on reboot (`apply.lua`):** the only backup lived in `/var/run` (tmpfs). Snapshots now go to `/etc/pwsentinel/backup_passwall2.uci` (mode 600, previous generation kept as `.prev.uci`, legacy path still read as fallback).
+- **A busy health sample counted as healthy:** lock-skipped runs now exit `75` and the watchdog logs-and-skips instead of treating it as a pass (or, on the failover path, as a verified success). Concurrent runs were also made to return 75 instead of racing the lock file's pid write.
+- **`LINK_DOWN` could override a perfect sample:** the verdict required the gateway to answer ICMP. A high probe success rate now wins; a gateway that simply does not answer ping no longer flips a healthy tunnel to `LINK_DOWN`.
+- **Stale quality card after failover:** `health.json` is now written after any failover, with the new node/samples and the streak reset. `apply` also refreshes the sample (already true since 1.1.0-r2), and the LuCI card flags a sample taken on a non-active node.
+- **`check` ignored a failed auto-apply:** the result is propagated and the process exits 1 after rolling back, instead of reporting success.
+- **Unverified node could become the winner (`node_bench.lua`):** when no node passed the deep test, the top `TCP_ONLY` node was promoted to `best_node` and could be auto-applied. It stays visible in the table but is never the recommendation now.
+- **Deep test collided with itself:** fixed port 48950 and flag `url_test_<id>` meant overlapping runs measured each other's proxy and cleaned up each other's processes. Port and flag are now per-process, and startup is waited on by polling instead of a fixed `sleep 1`.
+- **Node filter dropped legitimate nodes:** remarks containing `Front`/`Game` anywhere were excluded (e.g. "Frontier EU"). The filter now only excludes the `examplenode` placeholder, traffic-info remarks, and `rulenode`.
+- **`dns_bench` crashed on `io.popen` failure** before any report was saved; guarded now.
+- **Disabling the app left its cron behind:** `init.d` returned early when disabled, so a scheduled benchmark kept running. Cron is now reconciled (and reloaded) on every start, and only lines invoking `/usr/bin/pwsentinel` are removed.
+- **Unknown commands exited 0** and extra CLI arguments were dropped; both are fixed (`start-bench`/`start-health` forward arguments, unknown input exits 1).
+- **Direct DNS was never applied:** it is now set (`direct_dns`/`direct_dns_protocol`) when — and only when — the winning resolver passed the UDP poison check; a TCP-only/DoH-only winner stays advisory instead of being silently dropped.
+
+### Changed
+- One shared JSON encoder (`json.lua`) with atomic writes replaces two divergent private copies (`%q` could emit invalid JSON for a remark containing a newline, blanking the dashboard).
+- `verify_health` runs until its deadline instead of a decorative 25 s cap over a fixed 3 attempts.
+- Numeric UCI values are clamped in Lua and shell (probe count 2–12, ordered percentages, watchdog numbers), so a typo degrades to a default instead of a false `BROKEN`.
+- Shell injection surface reduced: probe targets, interface names, DoH URLs, node ids and the gateway are validated before interpolation; LuCI escapes every UCI/JSON value it renders as HTML (subscription remarks were previously injected raw).
+- ACL narrowed: only the specific state files the page reads, write access to `pwsentinel` UCI only, and the PassWall 2 backup is no longer web-readable.
+- Removed dead options `test_direct_dns`, `top_dns_count`, `bypass_mark` (never read by any code) from the shipped config, the LuCI form and the installer migration; `install.sh` now fills in options added since your install instead of preserving the old file forever, and fails clearly when run without a checkout.
+- LuCI: the quality card polls `health.json` every 30 s and re-renders in place; sparkline colours follow the configured thresholds; rollback runs in the background with a live log; a failed scheduler reload after Save is reported instead of silent; `health_history_size` got its missing form field.
+
+### Documentation
+- README (EN/FA), `docs/ARCHITECTURE.*` and `docs/TROUBLESHOOTING.*` rewritten from the code: quick start first, reference tables after, known limits stated plainly (Phase-1 CDN illusion, single-upstream subscriptions, restart cost). Removed stale claims (4-probe default, `failsafe_count`, "failover at failure #2", 170-node example).
+
+---
+
 ## [1.1.0] — 2026-12-11 (Active Path Quality Sampler & Rate-Based Watchdog)
 
 Field finding that motivated this release: on a single CDN-fronted node, **50–75% of new connections died 0.2 s after a successful TCP connect** (`Recv failure: Connection reset by peer`), while the LTE link itself was perfect (0% ICMP loss, 14 h uptime, MTU 1500). Sentinel reported "healthy" because every check was single-shot, and a plain-HTTP fallback masked the broken TLS path.

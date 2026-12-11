@@ -1,131 +1,22 @@
-# PassWall Sentinel 🛡️⚡
+# PassWall Sentinel
 
-> **دیده‌بان هوشمند ضد قطعی و موتور بنچمارک ایزوله نودها و دی‌ان‌اس برای OpenWrt و PassWall 2**  
-> *دستیار خودکار و خودترمیم‌شونده روی روتر با تست مستقیم از بستر WAN، شناسایی فعال مسمومیت DNS، امتیازدهی متناسب با توان CPU روتر، استریم زنده در پنل LuCI و رول‌بک ایمن.*
+یک پکیج Lua + Shell برای روترهای OpenWrt که روی آن‌ها PassWall 2 اجرا می‌شود. نودها و DNSهای اشتراک را از اینترفیس WAN بنچمارک می‌کند، اندازه می‌گیرد که «الان» چند درصد از اتصال‌های جدید از داخل تونل فعال موفق عبور می‌کنند، و تغییر نود/DNS را فقط پشت یک بکاپ و با rollback خودکار اعمال می‌کند.
 
-[![OpenWrt](https://img.shields.io/badge/OpenWrt-19.07%20--%2025.x%2B-blue.svg?logo=openwrt&logoColor=white)](https://openwrt.org)
-[![Architecture](https://img.shields.io/badge/Architecture-Universal%20(ARM%20%7C%20MIPS%20%7C%20x86)-orange.svg)]()
-[![Interface](https://img.shields.io/badge/LuCI-Modern%20JS%20Web%20UI-green.svg)]()
-[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-red.svg)](LICENSE)
+وقتی به کارتان می‌آید که PassWall 2 نود را فقط با ping انتخاب می‌کند و مدام حس می‌کنید «تلاش اول نمی‌رود، دومین بار می‌رود». این رفتار یعنی نود بخشی از اتصال‌های جدید را می‌اندازد؛ یک `curl` تکی آن را نصف مواقع سالم تشخیص می‌دهد.
 
-[**English Documentation**](README.md) • [**معماری فنی (Architecture)**](docs/ARCHITECTURE.fa.md) • [**عیب‌یابی (Troubleshooting)**](docs/TROUBLESHOOTING.fa.md) • [**تغییرات نسخه (Changelog)**](CHANGELOG.md)
+[معماری](docs/ARCHITECTURE.fa.md) · [عیب‌یابی](docs/TROUBLESHOOTING.fa.md) · [English](README.md) · [تغییرات نسخه](CHANGELOG.md)
 
----
+## پیش‌نیازها
 
-## 🎯 این پروژه دقیقاً چه مشکلی را حل می‌کند؟
+- OpenWrt نسخهٔ 19.07 تا 25.x با PassWall 2 نصب‌شده و سالم (بک‌اند `Xray` یا `sing-box`).
+- `curl` — اگر نباشد installer با `apk`/`opkg` نصبش می‌کند.
+- استک معمول LuCI یعنی `uci` و `nixio`.
 
-وقتی **PassWall 2** (`Xray` / `sing-box`) را روی روتر OpenWrt راه‌اندازی می‌کنید تا گوشی‌ها، تلویزیون و لپ‌تاپ‌ها بدون نصب اپ جداگانه اینترنت آزاد داشته باشند، در استفاده روزمره با ۴ دردسر واقعی روبه‌رو می‌شوید:
+چیزی کامپایل نمی‌شود و روی روتر Python یا Node اجرا نمی‌شود.
 
-1. **قطعی بی‌خبر نصفه‌شب:**  
-   نود فعال یا آی‌پی CDN شما نیمه‌شب مسدود یا مختل می‌شود و کل اینترنت خانه قطع می‌ماند تا کسی صبح وارد پنل LuCI شود و دستی نودها را تست کند.
-2. **مکث چندثانیه‌ای سایت‌ها (DNS Poisoning و DoH کند):**  
-   پکت‌های UDP پورت ۵۳ توسط تجهیزات فیلترینگ با آی‌پی جعلی پاسخ داده می‌شوند (مسمومیت DNS)، یا سرورهای DoH مسدود/کند باعث تأخیر ۱.۵ تا ۲ ثانیه‌ای پیش از باز شدن صفحه می‌شوند.
-3. **فشار روی پردازنده روترهای خانگی:**  
-   بعضی سابسکریپشن‌ها پروتکل‌های سنگین (مثل gRPC یا QUIC/Hysteria) را پیش‌فرض می‌گذارند که روی CPUهای ۷۱۶ مگاهرتزی ARM یا MIPS باعث داغ شدن و افت سرعت می‌شوند.
-4. **ترس از قفل شدن روتر:**  
-   اعمال یک کانفیگ خراب ممکن است دسترسی اینترنت کل روتر را ببندد.
+## شروع سریع
 
-**PassWall Sentinel** تماماً با **Lua + POSIX Shell** نوشته شده (بدون نیاز به کامپایل یا نصب Python/Node روی روتر). تمام نودها و ۵۰ سرور DNS را **بیرون از تونل فعال و مستقیماً از روی اینترفیس WAN** محک می‌زند، سبک‌ترین و سریع‌ترین گزینه واقعی را پیدا می‌کند، پس از اعمال تنظیمات سلامت اتصال را می‌سنجد و در صورت خرابی خودکار به تنظیمات قبلی برمی‌گردد.
-
----
-
-## ⚙️ سازوکار فنی و دقیق سیستم
-
-```
-                       [ اینترفیس فیزیکی WAN ]
-                     (SO_BINDTODEVICE / --interface)
-                                  │
-                                  ▼
-      ┌────────────────────────────────────────────────────────┐
-      │              موتور ارزیابی PassWall Sentinel           │
-      ├───────────────────────────┬────────────────────────────┤
-      │ ۱. ممیزی مستقیم DNS      │ ۲. تست دوفازی نودها        │
-      │    • کشف مسمومیت UDP 53  │    • فاز ۱: Ping + Jitter  │
-      │    • تست اتصال TCP 53    │      (سوکت غیرمسدودکننده)    │
-      │    • سنجش سرعت DoH 443   │    • فاز ۲: TTFB واقعی      │
-      │    (۴۰ خارجی + ۱۰ داخلی)  │      (پراکسی موقت SOCKS5)  │
-      └───────────────────────────┴────────────────────────────┘
-                                  │
-                                  ▼
-                  [ امتیازدهی آگاه از سخت‌افزار روتر ]
-                                  │
-            ┌─────────────────────┴─────────────────────┐
-            ▼                                           ▼
-     [ بررسی دستی در وب ]                       [ حالت اعمال تغییرات ]
-  (پنل LuCI و لاگ زنده)                  (اسنپ‌شات + ریستارت + تست ۲۵ ثانیه)
-                                                        │
-                                       ┌────────────────┴────────────────┐
-                                       ▼                                 ▼
-                                [ تایید سلامت ]                  [ رول‌بک خودکار ]
-                               (حفظ تنظیمات جدید)             (بازگشت به بک‌آپ UCI)
-```
-
-### ۱. ایزوله‌سازی کامل از WAN (بدون اختلال برای کاربران آنلاین)
-تست کردن نودها از درون خود تونل فعال باعث خطای اندازه‌گیری می‌شود و اگر تونل فعلی قطع باشد تمام تست‌ها از کار می‌افتند. سنتینل پروب‌های فاز ۱ و تست‌های مستقیم DNS را با `SO_BINDTODEVICE` روی اینترفیس فیزیکی (`direct_interface` با پیش‌فرض `wan`) و با فلگ `--interface` در `curl` می‌فرستد تا هیچ اختلالی در اتصال فعلی کاربران پیش نیاید.
-
-### ۲. تست دوفازی نودها و حالت فال‌بک `TCP_ONLY`
-* **فاز ۱ — غربالگری سریع TCP و Jitter (`node_bench.lua`):** به پورت هر نود در `/etc/config/passwall2` دو پروب متوالی غیرمسدودکننده با تایم‌اوت `1500ms` می‌زند، میانگین RTT و نوسان (`|rtt2 - rtt1|`) را می‌سنجد و لیست را بر اساس کمترین تأخیر مرتب می‌کند.
-* **فاز ۲ — تست واقعی عبور از فیلترینگ روی پورت موقت:** برای نامزدهای برتر، یک سرویس موقت SOCKS5 روی `127.0.0.1:48950` از طریق هسته خود PassWall 2 اجرا می‌شود (`NO_REC_PROCESS=1 /usr/share/passwall2/app.sh run_socks`). سپس **TTFB واقعی** به `http://www.apple.com/library/test/success.html` (با فال‌بک `https://www.google.com/generate_204` و تایم‌اوت ۳ تا ۵ ثانیه) اندازه‌گیری شده و پروسس موقت بلافاصله پاک‌سازی می‌شود.
-* **تداوم جستجو و عدم نمایش جدول خالی:** سنتینل تا سقف `max_nodes_to_test * 6` (در تنظیم پیش‌فرض تا ۳۰ نود) را برای یافتن ۵ نود سالم امتحان می‌کند. اگر در شرایط اختلال شدید هیچ نودی از فاز HTTP عبور نکند، ۵ نود برتر فاز ۱ با برچسب `TCP_ONLY` در جدول ذخیره می‌شوند تا جدول داشبورد هیچ‌گاه خالی نماند.
-
-### ۳. فرمول امتیازدهی متناسب با توان CPU روتر
-پینگ پایین به تنهایی کافی نیست؛ بعضی ترانسپورت‌ها پردازنده روتر را قفل می‌کنند:
-
-$$\text{Score} = (\text{TTFB} \times 0.5) + (\text{TCP Ping} \times 0.3) + (\text{Jitter} \times 0.5) + \text{Penalty}_{\text{CPU}}$$
-
-| پروتکل / ترانسپورت | جریمه (Penalty) | دلیل فنی |
-| :--- | :---: | :--- |
-| `VLESS` / `Trojan` (`raw`, `tcp`, `ws`, `httpupgrade`) | `0` | سبک و کم‌مصرف روی پردازنده‌های ARMv7/MIPS |
-| پروتکل `VMess` | `+80` | لایه رمزنگاری/هدر اضافه (با جریمه ترانسپورت جمع می‌شود) |
-| `xhttp` / `splithttp` | `+100` | سربار مدیریت چند اتصال HTTP |
-| `gRPC` | `+120` | سربار مالتی‌پلکسینگ HTTP/2 روی هسته‌های ضعیف |
-| `QUIC` / `h3` / `Hysteria` | `+180` | فشار بالای پردازش پکت‌های UDP در Userspace |
-
-### ۴. ممیزی ۵۰ ارائه‌دهنده DNS و تشخیص مسمومیت (DNS Poisoning)
-۴۰ سرور بین‌المللی و ۱۰ سرور تحریم‌شکن داخلی در سه لایه تست می‌شوند:
-* **UDP 53 (مستقیم):** یک درخواست استاندارد `example.com` ارسال می‌کند و بایت‌های پاسخ را برای شناسایی رنج‌های معروف آی‌پی جعلی سانسور (`188.114.98.*`، `10.10.34.*`، `10.10.35.*`) اسکن می‌کند. سرورهای آلوده با برچسب `POISONED` علامت خورده و حذف می‌شوند.
-* **TCP 53 (مستقیم):** تست غیرمسدودکننده پورت ۵۳ TCP (`poll` ۸۰۰ میلی‌ثانیه‌ای) جهت یافتن جایگزین در زمان اختلال UDP.
-* **DoH 443 (مستقیم):** ارسال کوئری باینری DoH با `curl` (تایم‌اوت اتصال ۱ ثانیه، حداکثر ۱.۵ ثانیه) برای پیدا کردن سریع‌ترین DoH قابل دسترس روی WAN خام.
-
-> [!NOTE]
-> **سیاست امنیتی DNS داخلی (`use_domestic_as_primary '0'`):** سرویس‌های تحریم‌شکن ایران (شکن، الکترو، 403.online، بگذر، رادار گیم) در یک جدول جداگانه **صرفاً جهت اطلاع** تست می‌شوند و تا زمانی که خودتان گزینه مربوطه را صراحتاً فعال نکنید، به عنوان DNS اصلی یا دایرکت انتخاب نمی‌شوند.
-
-### ۵. اعمال ایمن با رول‌بک خودکار و دیده‌بان ضد بریک
-* **اعمال ایمن (`apply.lua`):** از `/etc/config/passwall2` نسخه پشتیبان در `/var/run/pwsentinel/backup_passwall2.uci` می‌گیرد، نود و DoH برنده را ست می‌کند، `/etc/init.d/passwall2 restart` را اجرا کرده و بعد از ۴ ثانیه مکث، نتیجه را با یک تست **نرخ‌محور** (۲ از ۳ پروب HTTPS) تأیید می‌کند. fallback به HTTP ساده به‌عمد حذف شده چون مسیر TLS شکسته را پنهان می‌کرد. در صورت شکست، اسنپ‌شات قبلی خودکار برمی‌گردد.
-* **سنجش کیفیت مسیر فعال (`health.lua`):** نرخ موفقیت **اتصال‌های جدید** از داخل تونل فعال را اندازه می‌گیرد (پیش‌فرض ۴ پروب HTTPS) و هر خطا را دسته‌بندی می‌کند (`RESET`، `TLS_FAIL`، `TIMEOUT`، `DNS_FAIL` و `_AT_PROXY` وقتی اتصال TCP زیر ۱۰۰ms لوکال پذیرفته شده). تاریخچه لغزان در `/var/run/pwsentinel/health_history.tsv` نگه داشته می‌شود و حکم نهایی `HEALTHY` (≥۸۰٪)، `DEGRADED` (≥۵۰٪)، `BROKEN` یا `LINK_DOWN` (خرابی خود لینک WAN) است.
-* **دیده‌بان نرخ‌محور (`failsafe.sh`):** با بازه `failsafe_check_interval` (پیش‌فرض ۲ دقیقه) اجرا می‌شود و فقط بر اساس نرخ تأییدشده تصمیم می‌گیرد (`health_confirm_cycles`، پیش‌فرض ۲): ابتدا failover محافظت‌شده (فقط با `health_auto_failover='1'`، همراه با نمونه‌گیری مجدد و رول‌بک)، و در آخرین مرحله و تنها با اجازه صریح (`failsafe_emergency_disable='1'`) یک bypass **موقت** که همیشه بعد از `failsafe_recover_after` دقیقه PassWall 2 را دوباره روشن می‌کند. قطعی LTE به‌عنوان `LINK_DOWN` گزارش می‌شود و هرگز باعث تغییر نود نمی‌شود.
-
----
-
-## 🔍 اتصال بومی به UCI: منبع نودها و محل اعمال تغییرات
-
-سنتینل هیچ دیتابیس موازی نمی‌سازد و مستقیماً با ساختار رسمی UCI در OpenWrt کار می‌کند:
-
-* **منبع خواندن نودها:** سابسکریپشن خود را مثل همیشه در `LuCI -> Services -> PassWall 2 -> Node Subscribe` ثبت و آپدیت کنید؛ سنتینل نودها را مستقیماً از `/etc/config/passwall2` می‌خواند.
-* **مقصد اعمال تنظیمات تاییدشده:**
-  * `passwall2.rulenode.default_node` ➔ شناسه نود برنده (قابل مشاهده در `Basic Settings -> Main Node`)
-  * `passwall2.@global[0].remote_dns_doh` ➔ `<doh_url>,<doh_ip>` (قابل مشاهده در `DNS Settings -> Remote DNS`)
-  * `passwall2.@global[0].remote_dns_protocol` ➔ `'doh'`
-  * `pwsentinel.main.*` ➔ ذخیره آخرین نتایج (`best_node_id`, `best_node_name`, `best_doh_url`, `best_doh_ip`, `best_direct_dns`, `last_run_time`)
-
----
-
-## 📊 نمونه نتایج واقعی (روتر خانگی ARMv7 چهارهسته‌ای ۷۱۶MHz)
-
-| شاخص ارزیابی | قبل از بهینه‌سازی | بعد از PassWall Sentinel | نتیجه واقعی |
-| :--- | :--- | :--- | :--- |
-| **پروتکل نود فعال** | Trojan با `gRPC` | VLESS / Trojan با `WS + TLS` | کاهش محسوس مصرف CPU و نبود افت فرکانس |
-| **شروع لود صفحه (TTFB)** | ~3,543 ms | **712 ms** | **~۵ برابر باز شدن سریع‌تر صفحات** |
-| **پینگ و جیتر** | 230–429 ms (نوسان شدید) | **118 ms** (پایدار) | **بیش از ۲ برابر کاهش تأخیر و ثبات کامل** |
-| **سرعت دانلود** | 11.7 Mbps | **22.8 Mbps** | **~۲ برابر افزایش سرعت واقعی** |
-| **پاسخ‌دهی DoH ریموت** | 1,711 ms (سرور کند) | **600–665 ms** (Cloudflare Anycast) | **بیش از ۱ ثانیه صرفه‌جویی در هر کوئری DNS** |
-| **سلامت پورت ۵۳ UDP** | بی‌خبر از تزریق آی‌پی فیک | شناسایی خودکار سرورهای آلوده | حذف خطاهای گواهی و قطعی ناشی از سانسور |
-
----
-
-## 🚀 نصب و راه‌اندازی
-
-سازگار با OpenWrt نسخه 19.07 تا 25.x+ (پشتیبانی از `apk` و `opkg`). پیش‌نیازها: `passwall2`، `curl` و `tcping`.
+نصب از داخل یک checkout کلون‌شده روی خود روتر انجام می‌شود. `install.sh` باید داخل مخزن اجرا شود؛ اگر `./files` نباشد با یک پیام خطای صریح متوقف می‌شود، نه اینکه نصف‌کاره نصب کند.
 
 ```sh
 git clone https://github.com/mortezabahmani/passwall-sentinel.git
@@ -133,90 +24,201 @@ cd passwall-sentinel
 sh install.sh
 ```
 
-اسکریپت [`install.sh`](install.sh) به صورت خودکار مدیر پکیج (`apk` یا `opkg`) را تشخیص داده، وابستگی‌های `curl` و `tcping` را نصب می‌کند، فایل‌ها را از `./files/` در مسیرهای استاندارد OpenWrt کپی کرده، سرویس را فعال می‌کند و کش `rpcd` و `luci` را تازه‌سازی می‌نماید.
+Installer فایل‌ها را در مسیرهای استاندارد کپی می‌کند، پوشهٔ `/etc/pwsentinel/` را برای بکاپ ماندگار می‌سازد، مقادیر UCI فعلی‌تان را نگه می‌دارد و فقط آپشن‌هایی را که وجود ندارند اضافه می‌کند، سه آپشنی را که هیچ‌وقت اثری نداشتند حذف می‌کند (`test_direct_dns`، `top_dns_count`، `bypass_mark`)، سرویس را فعال می‌کند و کش‌های LuCI را پاک می‌کند.
 
-> [!TIP]
-> اگر از قالب‌هایی مثل `Proton2025` استفاده می‌کنید، پس از نصب یا آپدیت یک‌بار کلیدهای **Ctrl+F5** را در مرورگر بزنید تا نسخه جدید فایل جاوااسکریپت بارگذاری شود.
+نصب تازه با `pwsentinel.main.enabled='0'` می‌آید؛ یعنی هنوز هیچ زمانی‌بندی‌ای فعال نیست. در LuCI به **Services → PassWall Sentinel** بروید:
 
----
+1. **⚡ Run Benchmark Now** — همهٔ نودها و ۵۰ DNS را بدون دست‌زدن به تونل فعال تست می‌کند. خروجی فقط یک پیشنهاد است؛ چیزی switch نمی‌شود.
+2. **🩺 Health Check** — نودی را اندازه می‌گیرد که «همین الان» فعال است (بخش [Health](#health-تونل-فعال) را ببینید).
+3. **✅ Apply Recommendation** — فقط وقتی رتبه‌بندی درست به نظر می‌رسد. این کار PassWall 2 را restart می‌کند، پس همهٔ کلاینت‌های LAN حدود ۴۰ ثانیه قطع می‌شوند. اول `/etc/config/passwall2` قبلی ذخیره می‌شود؛ اگر مسیر جدید تأیید نشود، اسنپ‌شات خودکار برمی‌گردد.
 
-## 🖥️ پنل وب LuCI و اجرای غیرهمگام (Async)
+بعداً هم با **⏪ Rollback Snapshot** می‌توانید برگردید؛ rollback هم در پس‌زمینه با لاگ زنده اجرا می‌شود.
 
-مسیر پنل: **Services ➔ PassWall Sentinel** (`http://<router-ip>/cgi-bin/luci/admin/services/pwsentinel`)
+همین ترتیب از CLI:
 
-از آنجایی که تست کامل ۱۷۰+ نود و ۵۰ سرور DNS حدود ۹۰ تا ۱۲۰ ثانیه زمان می‌برد و ریستارت کامل PassWall 2 حدود ۳۹ ثانیه طول می‌کشد، اجرای همگام تحت وب باعث تایم‌اوت **۶۰ ثانیه‌ای `uhttpd`** و **۳۰ ثانیه‌ای `rpcd`** می‌شود (`XHR request aborted by browser`). سنتینل هر دو عملیات را در پس‌زمینه جداشده (`</dev/null >/dev/null 2>&1 &`) از طریق `fs.exec` اجرا کرده و فایل لاگ را هر ۱ ثانیه در پنجره مودال به‌صورت زنده نمایش می‌دهد:
+```sh
+pwsentinel check
+pwsentinel health
+pwsentinel apply
+pwsentinel rollback
+```
 
-* **کارت‌های وضعیت زنده:** نمایش نود فعال، DoH فعال، آخرین نود برنده، DNS مستقیم پیشنهادی و زمان آخرین تست.
-* **دکمه `⚡ Run Benchmark Now`:** اجرای تست پس‌زمینه و استریم زنده فاز ۱ و ۲ و تست DNS.
-* **دکمه `✅ Apply Recommendation`:** اعمال تنظیمات در پس‌زمینه همراه با نمایش مراحل بک‌آپ، ریستارت PassWall 2 و تست سلامت ۲۵ ثانیه‌ای.
-* **دکمه `⏪ Rollback Snapshot`:** بازگردانی فوری آخرین اسنپ‌شات.
-* **جدول ۵ نود برتر** و **جدول تفکیک‌شده DNS خارجی و داخلی** با نشانگرهای 🏆 DoH برتر، 🚀 TCP برتر، ⚡ UDP برتر و 🚫 مسموم.
+### روشن‌کردن زمان‌بندی
 
----
+زمان‌بندی اختیاری و دستی است. در تب **General Settings** تیک **Enable Sentinel** را بزنید، یا از SSH:
 
-## 💻 دستورات خط فرمان (`pwsentinel`)
+```sh
+uci set pwsentinel.main.enabled='1'
+uci commit pwsentinel
+/etc/init.d/pwsentinel restart
+```
 
-| دستور | توضیح کاربرد |
+این کار دو خط cron می‌سازد: بنچمارک طبق `check_interval` و دیده‌بان طبق `failsafe_check_interval`. حتی در این حالت هم دیده‌بان فقط **گزارش** می‌دهد، مگر اینکه failover خودکار یا bypass اضطراری را جداگانه روشن کنید (هر دو پیش‌فرض خاموش‌اند — بخش [دیده‌بان](#دیده‌بان-و-زمان‌بندی)).
+
+## اجزا چطور به هم وصل می‌شوند
+
+```text
+بنچمارک (node_bench.lua + dns_bench.lua)
+  تست کاندیدها روی اینترفیس WAN، بیرون از تونل فعال
+        │  رتبه‌بندی و best_* در latest_benchmark.json و UCI
+        ▼
+اعمال (apply.lua)                    سنجش کیفیت (health.lua)
+  اسنپ‌شات ← ست نود/DoH/DNS مستقیم    پروب تونل فعال، نرخ موفقیت،
+  ← restart پاس‌وال ← تأیید          کلاس خطاها، تاریخچهٔ لغزان
+  ← رول‌بک اسنپ‌شات در صورت شکست          │
+                                         ▼
+                                   دیده‌بان (failsafe.sh، cron)
+                                     فقط روی نرخ پایینِ تأییدشده:
+                                     failover (اختیاری) ← bypass (اختیاری و زمان‌دار)
+```
+
+### بنچمارک
+
+`node_bench.lua` دو فاز دارد:
+
+- **فاز ۱** برای هر نود دو اتصال TCP غیرمسدودکننده باز می‌کند، متصل به `direct_interface` (پیش‌فرض `wan`) با `SO_BINDTODEVICE`، و میانگین RTT و جیتر (`|rtt2 − rtt1|`) را ثبت می‌کند.
+- **فاز ۲** سریع‌ترین کاندیدها را از طریق یک SOCKS5 موقت که خود PassWall 2 بالا می‌آورد (`app.sh run_socks` روی `127.0.0.1` با پورت یکتا به‌ازای هر پروسه) تست عمیق می‌کند و TTFB واقعی را اندازه می‌گیرد. تا وقتی `max_nodes_to_test` نود سالم پیدا شود یا `max_nodes_to_test × 6` کاندید امتحان شده باشند ادامه می‌دهد.
+
+هر کاندید سالم یک امتیاز ترکیبی می‌گیرد (کمتر = بهتر):
+
+```text
+score = TTFB×0.5 + tcp_rtt×0.3 + jitter×0.5 + cpu_penalty
+```
+
+| ترانسپورت/پروتکل | جریمه |
+| :--- | ---: |
+| `raw` / `tcp` / `ws` / `httpupgrade` (VLESS، Trojan) | 0 |
+| `vmess` | +80 |
+| `xhttp` / `splithttp` | +100 |
+| `grpc` | +120 |
+| `quic` / `h3` / `hysteria` | +180 |
+
+این جریمه برای CPUهای ضعیف مثل ARMv7 با فرکانس ۷۱۶MHz است؛ آنجا ping پایین روی یک ترانسپورت سنگین زیر بار باز هم CPU را خفه می‌کند.
+
+دو رفتار مهم:
+
+- اگر **هیچ** نودی تست عمیق را رد کند، بازمانده‌های فاز ۱ با وضعیت `TCP_ONLY` نمایش داده می‌شوند تا جدول خالی نماند — اما هرگز به‌عنوان نود پیشنهادی ذخیره یا auto-apply نمی‌شوند. `TCP_ONLY` یعنی «TCP وصل می‌شود؛ مسیر پراکسی خودش تأیید نشده».
+- فاز ۱ خودِ *endpoint* نود را اندازه می‌گیرد که برای نودهای CDN‌دار لبهٔ CDN نزدیک شماست. پس همهٔ نودهای CDN سریع و تقریباً یکسان دیده می‌شوند. این رتبه‌بندی یک shortlist است، نه حکم نهایی؛ حکم نهایی را health می‌دهد که از تونل واقعی رد می‌شود.
+
+`dns_bench.lua` هر ۵۰ ریزالور `dns_list.lua` (۴۰ خارجی، ۱۰ ایرانی) را سه‌جوره روی WAN تست می‌کند: UDP 53 خام (payload پاسخ برای پیشوندهای معروف آی‌پی جعلی `188.114.98.*`، `10.10.34.*`، `10.10.35.*` بررسی و با برچسب `POISONED` رد می‌شود)، handshake روی TCP 53، و زمان‌سنجی DoH روی ۴۴۳. ریزالورهای داخلی فقط برای اطلاع تست می‌شوند و مگر با `use_domestic_as_primary='1'` به‌عنوان primary انتخاب نمی‌شوند.
+
+### Health: تونل فعال
+
+`health.lua` به تعداد `health_probe_count` (پیش‌فرض ۶) درخواست HTTPS از داخل تونلی می‌فرستد که همان لحظه فعال است و نرخ موفقیت را گزارش می‌کند. هر شکست از روی exit code و تایمینگ curl دسته‌بندی می‌شود:
+
+| برچسب | معنی |
 | :--- | :--- |
-| `pwsentinel check [--auto\|--quiet]` | اجرای کامل بنچمارک ایزوله، ذخیره JSON و ثبت پیشنهاد در UCI |
-| `pwsentinel test-nodes` | تست اختصاصی نودهای PassWall 2 |
-| `pwsentinel test-dns` | تست اختصاصی ۵۰ ارائه‌دهنده DNS روی WAN خام |
-| `pwsentinel status` | نمایش وضعیت فعلی PassWall 2 و آخرین نتایج پیشنهادی |
-| `pwsentinel apply` | اعمال نود و DoH پیشنهادی با اسنپ‌شات و تست سلامت نرخ‌محور (۲ از ۳) |
-| `pwsentinel rollback` | بازگردانی فایل پشتیبان `/var/run/pwsentinel/backup_passwall2.uci` |
-| `pwsentinel health [--json\|--quiet\|--failover]` | اندازه‌گیری نرخ موفقیت واقعی تونل فعال و دسته‌بندی خطاها (کد خروج ۰/۲/۳/۴) |
-| `pwsentinel failsafe` | اجرای دستی یک سیکل دیده‌بان نرخ‌محور |
-| `pwsentinel start-health` / `health-status` | اجرا و بررسی وضعیت سنجش کیفیت در پس‌زمینه |
-| `pwsentinel start-bench` / `bench-status` | اجرا و بررسی وضعیت بنچمارک پس‌زمینه |
-| `pwsentinel start-apply` / `apply-status` | اجرا و بررسی وضعیت اعمال تنظیمات پس‌زمینه |
-| `pwsentinel version` | نمایش نسخه برنامه |
+| `RESET` | ریست اتصال (curl 56) |
+| `TLS_FAIL` | شکست handshake در TLS ‏(35) |
+| `TIMEOUT` | تایم‌اوت اتصال/کل (28) |
+| `DNS_FAIL` | شکست resolve ‏(6) |
+| `CONNECT_REFUSED`، `EMPTY_REPLY`، `SEND_FAIL`، `ERR_<n>` | همان شکست curl |
+| `..._AT_PROXY` | اتصال TCP زیر ۱۰۰ms به‌صورت لوکال پذیرفته شده و بعد مرده — همان امضای «تلاش اول نمی‌رود» |
 
----
+حکم‌ها: در `health_min_success_pct` (پیش‌فرض ۸۰) یا بالاتر `HEALTHY`، در `health_degrade_pct` (پیش‌فرض ۵۰) یا بالاتر `DEGRADED`، وگرنه `BROKEN`. اگر baseline لینک (اینترفیس WAN/گیتوی/ICMP) پایین باشد **و** پروب‌ها هم شکست خورده باشند، حکم `LINK_DOWN` می‌شود — قطعی LTE هیچ‌وقت «نود خراب» گزارش نمی‌شود. ترتیب مهم است: نرخ موفقیت بالای پروب‌ها روی گیتوی ساکت در ICMP می‌چربد، چون ترافیکی که واقعاً از تونل رد شده شاهد قوی‌تری از یک ping است.
 
-## ⚙️ تنظیمات UCI (`/etc/config/pwsentinel`)
+هر سیکل در `/var/run/pwsentinel/health_history.tsv` ثبت می‌شود؛ کارت کیفیت در LuCI بیست نمونهٔ آخر را به‌صورت sparkline نشان می‌دهد و وقتی نمونهٔ جدیدی از cron رسید، هر ۳۰ ثانیه خودش را تازه می‌کند، لازم نیست صفحه را reload کنید. اگر هدفی دو سیکل پیاپی شکست بخورد و بقیه موفق باشند، ۳۰ دقیقه قرنطینه می‌شود تا یک endpoint فیلترشده نرخ را خراب نکند (همیشه حداقل دو هدف در چرخش می‌مانند).
+
+کدهای خروج: `0` سالم، `2` degraded، `3` broken، `4` لینک پایین، `75` رد شده چون اجرای دیگری قفل sampler را دارد.
+
+### Apply و rollback
+
+`apply.lua` اول ورودی‌ها را اعتبارسنجی می‌کند، بعد از `/etc/config/passwall2` در `/etc/pwsentinel/backup_passwall2.uci` اسنپ‌شات می‌گیرد (mode 600، نسل قبلی به‌صورت `backup_passwall2.prev.uci` نگه داشته می‌شود، و برای سازگاری در مسیر قدیم `/var/run` هم mirror می‌شود)، طبق `default_node` و DoH ریموت و DNS مستقیم را ست می‌کند — DNS مستقیم **فقط** وقتی اعمال می‌شود که ریزالور برنده تست poison روی UDP را رد کرده باشد (در `best_direct_dns_protocol` ذخیره می‌شود؛ برندهٔ TCP-only یا DoH-only فقط پیشنهاد می‌ماند) — commit و restart می‌کند و پروب می‌زند تا دو درخواست HTTPS موفق شود یا ۲۵ ثانیه بگذرد. در شکست، اسنپ‌شات برمی‌گردد و دوباره restart می‌شود.
+
+`pwsentinel rollback` اسنپ‌شات را برمی‌گرداند و restart می‌کند. در LuCI هم پس‌زمینه اجرا می‌شود تا restart چهل‌ثانیه‌ای به تایم‌اوت rpcd بخورد.
+
+### دیده‌بان و زمان‌بندی
+
+`/etc/init.d/pwsentinel` فقط `/etc/crontabs/root` را مدیریت می‌کند: یک خط بنچمارک (`check_interval`) و یک خط دیده‌بان (`failsafe_check_interval` با مقادیر 1m/2m/5m/10m). خاموش‌کردن اپ هر دو خط را حذف و cron را reload می‌کند.
+
+`failsafe.sh` دستور `pwsentinel health` را اجرا و روی حکم آن با هیسترزیس (`health_confirm_cycles` سیکل کم‌کیفیت متوالی) عمل می‌کند:
+
+1. `LINK_DOWN` یا نمونهٔ ردشده به‌خاطر قفل (exit 75): فقط log، بدون اقدام.
+2. کیفیت پایینِ تأییدشده و `health_auto_failover='1'`: از آخرین بنچمارک، نود بعدی‌ای که هم تست عمیق را رد کرده و هم هنوز در PassWall 2 وجود دارد انتخاب، مسیر جدید دوباره نمونه‌برداری و اگر به آستانهٔ سالم نرسد rollback می‌شود. تلاش ناموفق یک cooldown سی‌دقیقه‌ای می‌گذارد تا upstream مرده هر سیکل PassWall 2 را restart نکند.
+3. هنوز خراب تا `failsafe_loss_threshold` و `failsafe_emergency_disable='1'` (هر دو گیت پیش‌فرض خاموش‌اند): PassWall 2 موقتاً غیرفعال می‌شود. قبل از آن یک marker ماندگار در `/etc/config/.pwsentinel_bypass` نوشته می‌شود؛ تایمر جداشده بعد از `failsafe_recover_after` دقیقه PassWall 2 را دوباره روشن می‌کند و اگر روتر در این بازه reboot شود، init script در استارت marker را می‌بیند و فعالش می‌کند. پس bypass نمی‌تواند از یک reboot جان سالم به در ببرد.
+
+## مرجع دستورها (`pwsentinel`)
+
+| دستور | کار |
+| :--- | :--- |
+| `pwsentinel check [--auto\|--quiet]` | بنچمارک کامل + ممیزی DNS؛ گزارش و پیشنهادها را ذخیره می‌کند. `--auto` یعنی خودش apply هم می‌کند. `--quiet` جدول‌های per-node/per-DNS را پنهان می‌کند (خلاصه و مراحل apply همچنان چاپ می‌شوند). |
+| `pwsentinel health [--json\|--quiet\|--failover]` | یک نمونهٔ کیفیت از تونل فعال. `--failover` فقط وقتی `health_auto_failover='1'` باشد عمل می‌کند. |
+| `pwsentinel status` | نود/DoH فعال، حالت، آخرین اجرا، پیشنهادهای اخیر. |
+| `pwsentinel apply` | اعمال پیشنهاد ذخیره‌شده با اسنپ‌شات، restart، تأیید و rollback. |
+| `pwsentinel rollback` | برگرداندن اسنپ‌شات و restart پاس‌وال. |
+| `pwsentinel test-nodes` | فقط بنچمارک نودها (روی `direct_interface` و `max_nodes_to_test` تنظیم‌شده). |
+| `pwsentinel test-dns` | فقط ممیزی DNS. |
+| `pwsentinel failsafe` | یک سیکل دیده‌بان. |
+| `pwsentinel start-bench` / `bench-status` | بنچمارک پس‌زمینه برای LuCI؛ خروجی `OK`/`ALREADY_RUNNING` و وضعیت `RUNNING`/`IDLE`. |
+| `pwsentinel start-health` / `health-status` | نمونهٔ کیفیت پس‌زمینه. |
+| `pwsentinel start-apply` / `apply-status` | apply پس‌زمینه. |
+| `pwsentinel start-rollback` / `rollback-status` | rollback پس‌زمینه. |
+| `pwsentinel version` | رشتهٔ نسخه. |
+
+دستور یا آپشن ناشناخته با کد ۱ خارج می‌شود.
+
+## تنظیمات (`/etc/config/pwsentinel`)
 
 ```uci
 config settings 'main'
-    option enabled '1'                     # فعال‌سازی زمان‌بندی کرون و دیده‌بان
-    option auto_apply '0'                  # ۰: نیازمند تایید دستی | ۱: اعمال خودکار برنده
-    option check_interval '6h'             # بازه اجرا: 1h, 2h, 6h, 12h, 1d, 1w
-    option max_nodes_to_test '5'           # تعداد نود سالم هدف در رتبه‌بندی
-    option test_direct_dns '1'             # فعال‌سازی بنچمارک ۵۰ DNS مستقیم
-    option top_dns_count '50'              # تعداد سرورهای لیست DNS
-    option direct_interface 'wan'          # اینترفیس فیزیکی WAN برای bindtodevice
-    option bypass_mark '255'               # کلید تنظیم علامت فایروال
-    option failsafe_enabled '1'            # فعال‌سازی سوئیچ اضطراری ضد بریک
-    option failsafe_check_interval '2m'    # بازه دیده‌بان: 1m, 2m, 5m, 10m
-    option failsafe_loss_threshold '3'     # تعداد سیکل‌های کم‌کیفیت تأییدشده پیش از bypass اختیاری
-    option failsafe_emergency_disable '0'  # خاموش: بدون اجازه شما PassWall 2 غیرفعال نمی‌شود
-    option failsafe_recover_after '15'     # دقیقه‌های بازگشت خودکار پس از bypass
-    option health_probe_count '6'          # تعداد پروب HTTPS در هر سیکل از تونل فعال
-    option health_min_success_pct '80'     # نرخ مساوی یا بالاتر = HEALTHY
-    option health_degrade_pct '50'         # نرخ مساوی یا بالاتر = DEGRADED، پایین‌تر = BROKEN
-    option health_confirm_cycles '2'       # هیسترزیس: تعداد سیکل پیش از هر اقدام
-    option health_history_size '720'       # طول تاریخچه لغزان
-    option health_auto_failover '0'        # خاموش: فقط گزارش؛ failover سرویس را restart می‌کند
+    option enabled '0'                  # ۱: زمان‌بندی cron بنچمارک و دیده‌بان
+    option auto_apply '0'               # ۱: خود check برنده را اعمال می‌کند
+    option check_interval '6h'          # cron بنچمارک: 1h 2h 6h 12h 1d 1w
+    option max_nodes_to_test '5'        # تست عمیق تا این تعداد نود سالم
+    option direct_interface 'wan'       # اینترفیس پروب‌های مستقیم
+    option failsafe_enabled '1'         # دیده‌بان روشن/خاموش
+    option failsafe_check_interval '2m' # cron دیده‌بان: 1m 2m 5m 10m
+    option failsafe_loss_threshold '3'  # سیکل تأییدشده قبل از bypass اختیاری
+    option failsafe_emergency_disable '0' # ۱: اجازهٔ bypass موقت (بالا را ببینید)
+    option failsafe_recover_after '15'  # دقیقه تا روشن‌شدن خودکار بعد از bypass
+    option health_probe_count '6'       # پروب در هر سیکل (۲ تا ۱۲)
+    option health_min_success_pct '80'  # مساوی یا بالاتر = HEALTHY
+    option health_degrade_pct '50'      # مساوی یا بالاتر = DEGRADED، پایین‌تر = BROKEN
+    option health_confirm_cycles '2'    # هیسترزیس قبل از هر اقدام
+    option health_history_size '720'    # نمونه‌های نگهداشته‌شده (۷۲۰ یعنی تقریباً یک روز در بازهٔ ۲ دقیقه)
+    option health_auto_failover '0'     # ۱: اجازهٔ switch در health --failover
     option health_targets 'https://cp.cloudflare.com/generate_204,https://www.google.com/generate_204,https://connectivitycheck.gstatic.com/generate_204'
-    option use_domestic_as_primary '0'     # روی ۰ نگه دارید تا DNS داخلی اصلی نشود
+    option use_domestic_as_primary '0'  # ۱: DNS داخلی مجاز به primary شدن (توصیه نمی‌شود)
+    # وضعیت‌هایی که check می‌نویسد (دستی ویرایششان نکنید):
+    option last_run_time ''
+    option best_node_id ''
+    option best_node_name ''
+    option best_doh_url ''
+    option best_doh_ip ''
+    option best_direct_dns ''
+    option best_direct_dns_protocol ''
 ```
 
----
+مقادیر در کد به بازه‌های امن clamp می‌شوند (تعداد پروب ۲ تا ۱۲، ترتیب درصدها degrade < healthy و…) تا اشتباه تایپی در UCI به یک `BROKEN` کاذب تبدیل نشود و به پیش‌فرض برگردد.
 
-## 📚 مستندات تکمیلی
+## فایل‌های وضعیت
 
-* [**معماری فنی و راهنمای توسعه‌دهندگان (`docs/ARCHITECTURE.fa.md`)**](docs/ARCHITECTURE.fa.md) — ساختار کدها، مدل مجوزهای RPCD/UBUS، فرمت خروجی JSON و مکانیزم اجرای پس‌زمینه.
-* [**راهنمای عیب‌یابی (`docs/TROUBLESHOOTING.fa.md`)**](docs/TROUBLESHOOTING.fa.md) — راه‌حل خطاهای `Permission denied`، `XHR request aborted`، خالی ماندن جداول، `Pending First Check` و کش قالب `Proton2025`.
-* [**گزارش تغییرات (`CHANGELOG.md`)**](CHANGELOG.md) — فهرست دقیق تمام قابلیت‌ها و رفع باگ‌های انجام‌شده.
+وضعیت زمان اجرا در `/var/run/pwsentinel/` است (tmpfs — بعد از reboot پاک می‌شود، عمداً):
 
----
+| فایل | محتوا |
+| :--- | :--- |
+| `latest_benchmark.json` | گزارش بنچمارک خوانده‌شده توسط LuCI |
+| `health.json` | آخرین نمونهٔ کیفیت (حکم، نرخ، خطاها، ۲۰ ردیف آخر تاریخچه، baseline لینک) |
+| `health_history.tsv` | هر نمونه یک ردیف: زمان، ok، total، نرخ، حکم، نود |
+| `health_streak`، `health_quarantine`، `health_cooldown` | کتاب‌داری sampler |
+| `benchmark.log/.pid`، `apply.log/.pid`، `health.log/.pid`، `rollback.log/.pid` | لاگ جاب‌های پس‌زمینه و poll پنل |
+| `failsafe_triggered` | نشانگر هنگام فعال‌بودن bypass اضطراری |
 
-## 📄 لایسنس
+فایل‌های ماندگار: `/etc/pwsentinel/backup_passwall2.uci` (به‌همراه `.prev.uci`) و `/etc/config/.pwsentinel_bypass` (فقط هنگام bypass فعال).
 
-این پروژه تحت مجوز **Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0)** منتشر شده است:
+## محدودیت‌هایی که باید بدانید
 
-* **استفاده و تغییر آزاد:** استفاده شخصی، آموزشی و تغییر در کدها کاملاً مجاز است.
-* **منع فروش تجاری:** هرگونه فروش، اشتراک پولی یا استفاده تجاری از این کد یا نسخه‌های مشتق‌شده ممنوع است.
-* **الزام ذکر نام و لینک منبع:** در هر بازنشر یا استفاده در پروژه‌های دیگر، باید نام سازنده اصلی (**Morteza Bahmani**) و لینک مخزن [`mortezabahmani/passwall-sentinel`](https://github.com/mortezabahmani/passwall-sentinel) قید شود.
-* **ShareAlike:** نسخه‌های تغییریافته نیز باید دقیقاً با همین مجوز CC BY-NC-SA 4.0 منتشر شوند.
+- sampler کیفیت، اتصال‌های **جدید** را اندازه می‌گیرد. سشن‌های موجود روی نود خراب تا reconnect کار می‌کنند؛ دقیقاً همان چیزی که کاربر به‌صورت «با retry درست شد» حس می‌کند.
+- فاز ۱ بنچمارک *endpoint* نود را اندازه می‌گیرد. در اشتراک‌های CDN‌دار همهٔ endpointها روی لبه‌های نزدیک CDN نشسته‌اند، پس فاز ۱ نمی‌تواند جداشان کند — فاز ۲ و نرخ health می‌توانند.
+- اگر همهٔ کاندیدهای اشتراک روی یک upstream خراب مشترک باشند (مثلاً یک worker CDN)، هیچ switchی داخل همان مجموعه نرخ را درست نمی‌کند. sampler صادقانه `DEGRADED`/`BROKEN` می‌گوید؛ راه‌حل upstream دیگری است، نه failover بیشتر.
+- restart های PassWall 2 حدود ۴۰ ثانیه طول می‌کشند و همهٔ کلاینت‌ها را می‌اندازند. این هزینهٔ apply و failover و rollback است و به همین دلیل failover خودکار اختیاری است.
+- امتیازدهی `9999`مانند یک هیوریستیک رتبه‌بندی برای CPUهای ضعیف است، نه مدل ظرفیت. روی روتر قوی بیشتر کارش مرتب‌کردن بر اساس TTFB است.
 
-متن کامل مجوز در فایل [`LICENSE`](LICENSE) موجود است.
+## مستندات بیشتر
+
+- [معماری](docs/ARCHITECTURE.fa.md) — اینترفیس ماژول‌ها، اسکیمای JSON، قفل‌ها، ACL.
+- [عیب‌یابی](docs/TROUBLESHOOTING.fa.md) — خطاهای دسترسی، کارت‌های کهنه، `LINK_DOWN` در برابر `BROKEN`، بازیابی bypass، مشکلات rollback.
+
+## لایسنس
+
+CC BY-NC-SA 4.0 — استفادهٔ شخصی، اجتماعی و آموزشی؛ بدون فروش تجاری یا بسته‌بندی پولی؛ با ذکر نام و لینک به `mortezabahmani/passwall-sentinel`. متن کامل در [LICENSE](LICENSE).

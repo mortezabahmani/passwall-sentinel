@@ -1,154 +1,157 @@
-# PassWall Sentinel Architecture & Developer Reference
+# Architecture
 
-This document provides a technical breakdown of every module, OpenWrt integration point, asynchronous IPC contract, and runtime file used by **passwall-sentinel**.
+How the pieces fit together, what each module promises its callers, and where the sharp edges are. User-facing behaviour is in the [README](../README.md); this page is for reading the code.
 
----
+## File map
 
-## 1. Repository & Target Filesystem Map
-
-| Repository Path | OpenWrt Target Path | Purpose |
+| In the repo | On the router | Role |
 | :--- | :--- | :--- |
-| [`files/usr/bin/pwsentinel`](../files/usr/bin/pwsentinel) | `/usr/bin/pwsentinel` | CLI orchestrator, async subshell launcher (`start-bench`, `start-apply`), PID checks |
-| [`files/usr/share/pwsentinel/main.lua`](../files/usr/share/pwsentinel/main.lua) | `/usr/share/pwsentinel/main.lua` | Lua entrypoint coordinating benchmarks, JSON report generation, UCI reads/writes |
-| [`files/usr/share/pwsentinel/node_bench.lua`](../files/usr/share/pwsentinel/node_bench.lua) | `/usr/share/pwsentinel/node_bench.lua` | Two-phase PassWall 2 node tester (TCP/Jitter via `bindtodevice` + ephemeral SOCKS5 TTFB) |
-| [`files/usr/share/pwsentinel/dns_bench.lua`](../files/usr/share/pwsentinel/dns_bench.lua) | `/usr/share/pwsentinel/dns_bench.lua` | Direct WAN 50-DNS auditor (UDP 53 poison check, TCP 53 poll, DoH 443 curl) |
-| [`files/usr/share/pwsentinel/dns_list.lua`](../files/usr/share/pwsentinel/dns_list.lua) | `/usr/share/pwsentinel/dns_list.lua` | Curated Lua table of 40 foreign + 10 Iranian domestic resolvers |
-| [`files/usr/share/pwsentinel/apply.lua`](../files/usr/share/pwsentinel/apply.lua) | `/usr/share/pwsentinel/apply.lua` | Atomic UCI snapshot backup, PassWall 2 config update/restart, rate-based health verifier (2-of-3 HTTPS probes), rollback |
-| [`files/usr/share/pwsentinel/health.lua`](../files/usr/share/pwsentinel/health.lua) | `/usr/share/pwsentinel/health.lua` | Active-path quality sampler: N HTTPS probes through the live tunnel, RST/TLS/timeout classification, sliding success-rate history, optional guarded failover |
-| [`files/usr/share/pwsentinel/failsafe.sh`](../files/usr/share/pwsentinel/failsafe.sh) | `/usr/share/pwsentinel/failsafe.sh` | Rate-based watchdog with hysteresis: acts only on confirmed low success-rate, never leaves PassWall 2 disabled |
-| [`files/etc/config/pwsentinel`](../files/etc/config/pwsentinel) | `/etc/config/pwsentinel` | OpenWrt UCI configuration & latest saved winner metadata |
-| [`files/etc/init.d/pwsentinel`](../files/etc/init.d/pwsentinel) | `/etc/init.d/pwsentinel` | Procd trigger & cron job installer (`/etc/crontabs/root`) |
-| [`files/usr/share/luci/menu.d/luci-app-pwsentinel.json`](../files/usr/share/luci/menu.d/luci-app-pwsentinel.json) | `/usr/share/luci/menu.d/luci-app-pwsentinel.json` | Registers `Services -> PassWall Sentinel` in LuCI (`order: 55`) |
-| [`files/usr/share/rpcd/acl.d/luci-app-pwsentinel.json`](../files/usr/share/rpcd/acl.d/luci-app-pwsentinel.json) | `/usr/share/rpcd/acl.d/luci-app-pwsentinel.json` | RPCD/UBUS ACL rules for UCI access, file read/write, and command execution |
-| [`files/www/luci-static/resources/view/pwsentinel/overview.js`](../files/www/luci-static/resources/view/pwsentinel/overview.js) | `/www/luci-static/resources/view/pwsentinel/overview.js` | Modern LuCI JS view (`view.extend`) with live status cards, tables, and async log modals |
+| `files/usr/bin/pwsentinel` | `/usr/bin/pwsentinel` | CLI dispatcher; background job launchers (`start-*`/`*-status`) |
+| `files/usr/share/pwsentinel/main.lua` | `/usr/share/pwsentinel/main.lua` | Entry point: `check`, `apply`, `rollback`, `status`, `test-nodes`, `test-dns`, `health`, `failsafe` |
+| `files/usr/share/pwsentinel/json.lua` | `/usr/share/pwsentinel/json.lua` | The one JSON encoder (and atomic JSON writer) used by every module |
+| `files/usr/share/pwsentinel/node_bench.lua` | `/usr/share/pwsentinel/node_bench.lua` | Two-phase node tester (WAN TCP/jitter, then ephemeral SOCKS5 TTFB) |
+| `files/usr/share/pwsentinel/dns_bench.lua` | `/usr/share/pwsentinel/dns_bench.lua` | 50-resolver WAN audit (UDP poison check, TCP 53, DoH timing) |
+| `files/usr/share/pwsentinel/dns_list.lua` | `/usr/share/pwsentinel/dns_list.lua` | 40 foreign + 10 Iranian resolver table |
+| `files/usr/share/pwsentinel/apply.lua` | `/usr/share/pwsentinel/apply.lua` | Snapshot, apply node/DoH/direct-DNS, restart, verify, rollback |
+| `files/usr/share/pwsentinel/health.lua` | `/usr/share/pwsentinel/health.lua` | Active-tunnel quality sampler; optional guarded failover |
+| `files/usr/share/pwsentinel/failsafe.sh` | `/usr/share/pwsentinel/failsafe.sh` | Rate-based watchdog with hysteresis and opt-in bypass |
+| `files/etc/config/pwsentinel` | `/etc/config/pwsentinel` | UCI settings + last recommendations |
+| `files/etc/init.d/pwsentinel` | `/etc/init.d/pwsentinel` | Cron maintenance + bypass recovery on start |
+| `files/usr/share/luci/menu.d/luci-app-pwsentinel.json` | same path | LuCI menu entry (`Services → PassWall Sentinel`, order 55) |
+| `files/usr/share/rpcd/acl.d/luci-app-pwsentinel.json` | same path | RPCD ACL for the page |
+| `files/www/luci-static/resources/view/pwsentinel/overview.js` | same path | LuCI view |
 
----
+## Module interfaces
 
-## 2. Asynchronous Web UI & RPCD Execution Model
+Each module is small on purpose: a Lua file returning a table with one entry point. The test surface is that entry point — everything else is private.
 
-On OpenWrt routers, synchronous HTTP execution via CGI/RPC faces two hard limits:
-1. **`uhttpd` `script_timeout` (`60s`):** Long-running `/cgi-bin/cgi-exec` calls are killed at 60 seconds, dropping the browser XHR socket (`XHR request aborted by browser`).
-2. **`rpcd` pipe wait (`30s`):** Calling a script via `ubus call file exec` blocks until the child closes stdout and stderr pipes. If a background subshell inherits those file descriptors (`( cmd ) &` without closing FDs), `rpcd` stalls for 30 seconds and returns `UBUS_STATUS_TIMEOUT` (code `7`).
+### `main.lua` — dispatch and reporting
 
-### How Sentinel Solves Both Cleanly
+- Parses `arg` strictly: unknown actions, and unknown options for `check`/`health`, exit 1.
+- `check` writes `latest_benchmark.json` atomically, persists `best_*` to UCI, optionally applies (only when a deep-tested winner exists), and samples health **last** so the card describes the node active at exit.
+- `test-nodes`/`test-dns` honour `direct_interface` (and `max_nodes_to_test`) exactly like `check`.
 
+### `json.lua` — one encoder
+
+Exported: `encode(value)`, `write_file(path, value)`.
+
+- Escapes quotes, backslash and all control characters (`\u00XX`). The previous private copies disagreed here: `main.lua` used `%q`, which emits `"\<newline>"` for an embedded newline — invalid JSON that blanked the whole dashboard card.
+- `write_file` writes `path.tmp` then renames, so LuCI polling never reads a torn file. Empty tables encode as `[]`; the UI treats `errors` accordingly.
+
+### `node_bench.lua`
+
+`run({iface, max_candidates, quiet})` → `{best_node, candidates, total_nodes, reachable_nodes}` (or `nil, err`).
+
+- Phase 1: two `nixio` non-blocking connects bound to `iface` (`bindtodevice`), 1500 ms poll, average RTT and `|Δ|` jitter.
+- Phase 2: for each candidate, `app.sh run_socks` on a **per-process** port (`48950 + pid % 10000`) with a per-process flag (`url_test_<id>_<pid>`), wait until the listener accepts (poll, max ~3 s — a fixed `sleep 1` mis-scored slow starts), curl for TTFB, then kill exactly that flag's processes. Per-process port+flag is what makes overlapping UI/cron/CLI runs safe: no shared listener to measure the wrong node through, no cross-run kills.
+- Input filter: sections of type `nodes` with address/port/remarks, excluding the `examplenode` placeholder (by section name or `Example…` remark), traffic-info remarks (`…/1TB` style), and the `rulenode` shunt node. Legitimate names containing "Front"/"Game" are no longer dropped.
+- If nothing passes Phase 2, candidates are returned as `TCP_ONLY` for display and `best_node` stays **nil** — an unverified node is never persisted as the recommendation or auto-applied.
+
+### `dns_bench.lua`
+
+`run({iface, allow_domestic_as_primary, quiet})` → `{results, best_doh, best_tcp, best_udp, best_domestic, best_direct}`.
+
+- UDP 53: raw A-query for `example.com`, checks reply bytes for `188.114.98.*`, `10.10.34.*`, `10.10.35.*` → `POISONED`.
+- TCP 53: non-blocking handshake, 800 ms poll. DoH 443: `curl --interface <iface>`.
+- `io.popen` failures are guarded (a nil handle used to crash the whole `check` before anything was saved).
+- `best_direct` = best foreign UDP, else TCP, else DoH (domestic only with the opt-in). Only a UDP winner is ever *applied* as direct DNS (see `apply.lua`); the rest stays advisory.
+
+### `health.lua`
+
+`run({json, quiet, failover})` → `{code, verdict, rate, failover, payload}`; `{skipped=true, code=75}` when the lock is held.
+
+Sampling: `health_probe_count` HTTPS requests through the live tunnel, start target rotating by history length so the extra probe does not always hit the same endpoint. Curl exit codes map to `RESET`/`TLS_FAIL`/`TIMEOUT`/`DNS_FAIL`/…, with `_AT_PROXY` appended when the local connect was accepted in <100 ms and TLS never started.
+
+Verdict, in order:
+
+1. `rate >= health_min_success_pct` → `HEALTHY` (checked first: a high rate through the tunnel beats a silent ICMP gateway),
+2. baseline down (`wan_up` false: WAN interface down, or both gateway and 1.1.1.1 ICMP silent) → `LINK_DOWN`,
+3. `rate >= health_degrade_pct` → `DEGRADED`, else `BROKEN`.
+
+Numbers from UCI are clamped (probes 2–12, percentages ordered, history 24–10000). Probe targets must be `https://` URLs without shell-significant characters; anything else is dropped and the built-in defaults are used.
+
+Quarantine is cross-cycle: a target with zero successes in two consecutive cycles — while the overall rate is ≥60% and at least one other target works — is skipped for 30 minutes. At least two targets always remain in rotation. (The first version counted within-cycle probes; with 3 targets and 4 probes the middle target only ever got one probe, so a consistently filtered endpoint pinned the rate at 75% forever.)
+
+Failover (`--failover` + `health_auto_failover='1'` + streak ≥ `health_confirm_cycles` + not in cooldown): pick the first node in `latest_benchmark.json` whose object has `status="OK"` and which still exists in PassWall 2 UCI. The scan extracts `id` and `status` independently per object — Lua `pairs()` order is not stable, so the old "id before status" regex could return the worst node in the report. Apply, re-sample, keep only if the new rate clears the healthy threshold; otherwise restore the snapshot and arm a 30-minute cooldown. `health.json` is written **after** failover (with the new node, samples and a zeroed streak), so the card never shows the node just switched away from.
+
+Locking: `mkdir` lock in `/var/run/pwsentinel/health.lock` with pid+token; release removes it only if the token still matches. A contender that finds no pid yet waits a second instead of stealing a just-created lock. State writes (`health.json`, history, streak, quarantine) go through atomic temp+rename.
+
+### `apply.lua`
+
+`apply(node_id, doh_url, doh_ip, direct_dns)` → `true, msg` / `false, msg`. `direct_dns` is `{ip=…, protocol="udp"}` (a plain IPv4 string is also accepted and treated as UDP).
+
+- Validates before touching anything: node id `^[%w_%-]+$`, DoH URL is `https://` without quotes/whitespace, direct IP is a real IPv4.
+- Snapshot first: `/etc/config/passwall2` → `/etc/pwsentinel/backup_passwall2.uci` (tmp+rename, mode 600), previous snapshot rotated to `.prev.uci`, mirrored to the legacy `/var/run` path. The persistent location is the point: `/var/run` is tmpfs, so the old backup vanished on reboot while rollback still referenced it.
+- Sets `rulenode.default_node`, `remote_dns_doh`/`remote_dns_protocol`, and — only for a verified UDP winner — `direct_dns`/`direct_dns_protocol`. (`get_direct_dns` in PassWall 2's `app.sh` reads exactly those two keys when the protocol is `udp`/`tcp`.)
+- Restart, then verify until **two** HTTPS probes succeed or 25 s elapse. One probe on a 50%-lossy path is a coin flip; there is deliberately no plain-HTTP fallback, which would hide a broken TLS handshake.
+- `restore_backup()` copies the snapshot back (persistent file first, legacy second) and restarts. PassWall 2's `reload` is a full restart; the code calls `restart` explicitly.
+
+### `failsafe.sh` + init script
+
+Rate-based watchdog. It takes its own `mkdir` lock, refuses to run while a benchmark/apply pid is alive or PassWall 2 is already off, validates/clamps every numeric UCI value, and reads the health exit code:
+
+- `0` healthy → nothing. `75` skipped → nothing (a busy sampler is not evidence of health *or* of breakage; the old code treated it as healthy and reset nothing).
+- `4` `LINK_DOWN` → log only; the LTE/WAN link is never blamed on the node.
+- `2`/`3` with streak ≥ `health_confirm_cycles` and `health_auto_failover='1'` → `health --failover` (which re-verifies and can roll back; a 75 is reported as skipped, not as success).
+- Streak ≥ `failsafe_loss_threshold` and `failsafe_emergency_disable='1'` → write `/etc/config/.pwsentinel_bypass`, disable PassWall 2, reload, and arm a detached timer that re-enables it after `failsafe_recover_after` minutes. `init.d/pwsentinel:start_service` checks the marker on every start (recovery runs even when the app is disabled) and re-enables PassWall 2 there, so a reboot inside the bypass window cannot leave the router proxy-less forever — the failure mode of the previous version, whose only recovery was the timer dying with the reboot.
+
+The init script maintains cron only. `setup_cron` removes lines invoking `/usr/bin/pwsentinel` (not any line merely containing the word), writes the benchmark line (`check_interval`) and watchdog line (`failsafe_check_interval`), and reloads cron **including when disabled** — otherwise turning the app off in LuCI left a scheduled benchmark running. Unknown interval values fall back to the defaults with a log line.
+
+## Async LuCI model
+
+Two hard limits shape the UI: `uhttpd` kills CGI after 60 s (`script_timeout`), and `rpcd` waits up to 30 s for a spawned child's pipes to close (`UBUS_STATUS_TIMEOUT`).
+
+So every long action (benchmark, health, apply, rollback) goes through a `start-*` launcher that returns `OK` immediately:
+
+```text
+browser ──fs.exec──▶ pwsentinel start-bench ──▶ OK (~30 ms)
+                        └─ (lua main.lua check …) </dev/null >/dev/null 2>&1 &
+                           pid → /var/run/pwsentinel/benchmark.pid
+browser ──fs.read──▶ benchmark.log   (every 1 s, into the modal)
+browser ──fs.exec──▶ bench-status    (fallback: RUNNING / IDLE)
 ```
-[LuCI Browser JS]                                 [OpenWrt Router]
-      │                                                   │
-      ├── fs.exec('/usr/bin/pwsentinel', ['start-bench'])─┤ (returns "OK" in ~30ms via UBUS)
-      │                                                   ├── forks subshell with FDs closed:
-      │                                                   │   (lua main.lua check ... ) </dev/null >/dev/null 2>&1 &
-      │                                                   └── writes PID to /var/run/pwsentinel/benchmark.pid
-      │                                                       (Lua sets io.stdout:setvbuf("no"))
-      │
-      ├── setInterval(1000ms) ───────────────────────────► fs.read('/var/run/pwsentinel/benchmark.log')
-      │     └── appends live terminal output into <pre>
-      │
-      └── sees "=== __BENCHMARK_COMPLETE__ ===" ──────────► renders "Refresh View & Show Tables" button
-            (or every 5s after 10s polls bench-status == IDLE)
-```
 
-Both **Run Benchmark Now** (`start-bench` / `bench-status` / `benchmark.log`) and **Apply Recommendation** (`start-apply` / `apply-status` / `apply.log`) use this exact decoupled pattern, eliminating timeouts even when benchmarking 170+ nodes (90–120s) or restarting PassWall 2 (~39s).
+The subshell closes all three standard streams, `main.lua` disables stdout buffering (`setvbuf("no")`), and completion is detected by the `=== __*_COMPLETE__ ===` marker or the status fallback. The quality card also polls `health.json` every 30 s and re-renders in place when the timestamp changes (interval cleared when the view leaves the DOM).
 
----
+## State files and JSON
 
-## 3. RPCD ACL & LuCI State Loading
+Runtime state in `/var/run/pwsentinel/` (tmpfs): `latest_benchmark.json`, `health.json`, `health_history.tsv`, `health_streak`, `health_quarantine`, `health_cooldown`, `benchmark|apply|health|rollback.log/.pid`, `failsafe_triggered`. Persistent: `/etc/pwsentinel/backup_passwall2.uci{,.prev.uci}`, `/etc/config/.pwsentinel_bypass`.
 
-In [`overview.js`](../files/www/luci-static/resources/view/pwsentinel/overview.js):
-- UCI configurations (`passwall2` and `pwsentinel`) are loaded via LuCI's native `uci.load()` API rather than raw `fs.read('/etc/config/...')`, because RPCD strictly protects `/etc/config/` from raw file reads.
-- Benchmark results are read from `/var/run/pwsentinel/latest_benchmark.json`, with a catch fallback to `/tmp/run/pwsentinel/latest_benchmark.json` because OpenWrt mounts `/var/run` as a symlink to `/tmp/run`.
-- [`luci-app-pwsentinel.json`](../files/usr/share/rpcd/acl.d/luci-app-pwsentinel.json) grants:
-  - `read`: `cgi-io: ["exec"]`, `uci: ["pwsentinel", "passwall2"]`, `ubus.file: ["read", "exec"]`, `ubus.uci: ["get"]`, plus read/exec paths on `/var/run/pwsentinel/*`, `/tmp/run/pwsentinel/*`, and `/usr/bin/pwsentinel*`.
-  - `write`: adds write access on `/var/run/pwsentinel/*` & `/tmp/run/pwsentinel/*`, exec on `/etc/init.d/pwsentinel*`, and `ubus.uci: ["get", "set", "commit"]`.
+`latest_benchmark.json`:
 
----
-
-## 4. Node Benchmarking Internals (`node_bench.lua`)
-
-### Filtering Input Nodes
-Iterates over `passwall2` sections of type `nodes` that contain `address`, `port`, and `remarks`, excluding placeholder entries whose `remarks` match `"rulenode"`, `"Example"`, `"Front"`, `"Game"`, or `"1TB"`.
-
-### Phase 1: Raw Interface-Bound TCP & Jitter
-`test_tcp_and_jitter(host, port, iface)` runs `probe_tcp_once()` twice per node:
-- Creates a non-blocking `nixio.socket("inet", "stream")`.
-- Binds directly to the physical WAN interface (`s:setopt("socket", "bindtodevice", iface)`).
-- Polls write readiness (`nixio.poll(fds, 1500)`).
-- Computes `avg_rtt = (rtt1 + rtt2) / 2` and `jitter = math.abs(rtt2 - rtt1)`.
-- Sorts reachable nodes ascending by `tcp_rtt`.
-
-### Phase 2: Ephemeral SOCKS5 Proxy Test & Scoring
-Up to `max_attempts = math.min(target_working * 6, #active_nodes)` (default max `30` nodes for `max_candidates = 5`) are deeply tested:
-1. Launches `NO_REC_PROCESS=1 /usr/share/passwall2/app.sh run_socks flag='url_test_<id>' node='<id>' bind=127.0.0.1 socks_port=48950 config_file='url_test_<id>.json'`.
-2. Sleeps `1` second, then curls `http://www.apple.com/library/test/success.html` (and falls back to `https://www.google.com/generate_204`) via `-x socks5h://127.0.0.1:48950` (`--connect-timeout 3 --max-time 5`), extracting `%{http_code}:%{time_starttransfer}`.
-3. Kills any ephemeral process matching `url_test_<id>` via `busybox pgrep -af` and deletes `/tmp/etc/passwall2/*url_test_<id>*.*`.
-4. Calculates composite score for `200`/`204` responses:
-   $$\text{Score} = (\text{ttfb} \times 0.5) + (\text{tcp\_rtt} \times 0.3) + (\text{jitter} \times 0.5) + \text{Penalty}_{\text{CPU}}$$
-5. **Fallback:** If zero nodes pass HTTP/HTTPS verification, Sentinel preserves the top `max_candidates` reachable Phase 1 nodes with `status = "TCP_ONLY"` and `score = tcp_rtt + (jitter * 0.5)`.
-
----
-
-## 5. Direct DNS Auditor Internals (`dns_bench.lua`)
-
-Tests all 50 resolvers in [`dns_list.lua`](../files/usr/share/pwsentinel/dns_list.lua) (`40` `foreign`, `10` `domestic`):
-1. **UDP 53 (`test_udp_direct`):** Sends a 29-byte DNS A-record query for `example.com` via `nixio.socket("inet", "dgram")` bound to `iface` (`rcvtimeo`/`sndtimeo = 2`). Checks raw response payload bytes (`string.char(...)`) for hijacked fake-IP prefixes:
-   - `188.114.98.*`
-   - `10.10.34.*`
-   - `10.10.35.*`
-   If found, returns `POISONED`.
-2. **TCP 53 (`test_tcp_direct`):** Non-blocking TCP handshake on port `53` bound to `iface` with `800 ms` poll timeout.
-3. **DoH 443 (`test_doh_direct`):** Runs `curl -s --connect-timeout 1 --max-time 1.5 --interface <iface>` against `?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB`.
-
-### Primary Selection Policy
-- `best_doh`, `best_tcp`, `best_udp` are chosen exclusively from clean (`OK`, unpoisoned) `foreign` entries.
-- `best_domestic` tracks the fastest clean Iranian resolver for reference display.
-- `best_direct` comes from `best_foreign_udp or best_foreign_tcp or best_foreign_doh` unless `use_domestic_as_primary` is explicitly `'1'`.
-
----
-
-## 6. Runtime State Files (`/var/run/pwsentinel/`)
-
-| File | Description |
-| :--- | :--- |
-| `latest_benchmark.json` | Complete JSON report read by LuCI (`timestamp`, `best_*`, `nodes`, `dns`, counts) |
-| `benchmark.log` / `benchmark.pid` | Live output stream and PID for async `start-bench` jobs |
-| `apply.log` / `apply.pid` | Live output stream and PID for async `start-apply` jobs |
-| `backup_passwall2.uci` | Snapshot of `/etc/config/passwall2` captured immediately before applying changes |
-| `failsafe_count` | Counter tracking consecutive connectivity failures by `failsafe.sh` |
-| `failsafe_triggered` | Timestamp marker written when emergency PassWall bypass engages |
-
-### JSON Schema (`latest_benchmark.json`)
 ```json
 {
-  "timestamp": "YYYY-MM-DD HH:MM:SS",
-  "total_nodes": 174,
-  "reachable_nodes": 162,
-  "best_node": { "id": "...", "remarks": "...", "protocol": "vless", "transport": "ws", "tcp_rtt": 50.4, "jitter": 23.4, "ttfb": 1248.7, "score": 651.1, "status": "OK" },
-  "best_doh": { "name": "Cloudflare (1.1.1.1)", "ip": "1.1.1.1", "doh": "https://1.1.1.1/dns-query", "doh_time": 600.6, "doh_status": "OK" },
-  "best_tcp": { "..." },
-  "best_udp": { "..." },
-  "best_direct": { "..." },
-  "best_domestic": { "..." },
-  "nodes": [ /* up to 5 ranked candidates */ ],
-  "dns": [ /* 50 audited DNS records */ ]
+  "timestamp": "2026-12-11 07:38:00",
+  "total_nodes": 109, "reachable_nodes": 108,
+  "best_node": { "id": "C5WG5tHp", "remarks": "…", "protocol": "vless", "transport": "ws",
+                 "tcp_rtt": 119.1, "jitter": 8.2, "ttfb": 1213.6, "score": 646.6, "status": "OK" },
+  "best_doh": { "name": "Cloudflare (1.1.1.1)", "ip": "1.1.1.1", "doh": "https://1.1.1.1/dns-query",
+                "doh_time": 589.7, "doh_status": "OK" },
+  "best_tcp": { }, "best_udp": { }, "best_direct": { }, "best_domestic": { },
+  "nodes": [ ], "dns": [ ]
 }
 ```
 
----
+`health.json`:
 
-## 7. Scheduler, Quality Sampler & Anti-Brick Watchdog (`init.d` + `health.lua` + `failsafe.sh`)
+```json
+{
+  "timestamp": "…", "node": { "id": "…", "name": "…" },
+  "probe_count": 6, "success": 5, "success_rate": 83, "verdict": "HEALTHY",
+  "consecutive_failures": 0, "thresholds": { "healthy": 80, "degraded": 50 },
+  "link": { "wan_up": true, "wan_state": "up", "gateway": "192.168.0.1",
+            "gateway_ok": true, "inet_ok": true },
+  "errors": { "TLS_FAIL_AT_PROXY": 1 },
+  "samples": [ { "url": "…", "code": "204", "connect_ms": 5, "tls_ms": 1063,
+                 "total_ms": 1258, "rc": 0, "state": "OK", "ok": true } ],
+  "history": [ { "time": "…", "ok": 5, "total": 6, "rate": 83,
+                 "verdict": "HEALTHY", "node": "…" } ],
+  "failover": { "from": "…", "to": "…", "rate_after": 100 }
+}
+```
 
-- [`/etc/init.d/pwsentinel`](../files/etc/init.d/pwsentinel) configures `/etc/crontabs/root` cleanly without spawning a competing procd polling loop (preventing race conditions):
-  - Periodic benchmark per `check_interval` (`1h`, `2h`, `6h`, `12h`, `1d` at 04:00, `1w` Sunday 04:00).
-  - Watchdog per `failsafe_check_interval` (`1m`, `2m` default, `5m`, `10m`).
-- [`health.lua`](../files/usr/share/pwsentinel/health.lua) is the sampling engine:
-  - Sends `health_probe_count` HTTPS probes (default 6, start target rotates each cycle) through the **live** tunnel, so it measures what clients actually experience rather than a direct-WAN TCP handshake.
-  - Classifies every failure: `RESET`, `TLS_FAIL`, `TIMEOUT`, `DNS_FAIL`, `EMPTY_REPLY`, and appends `_AT_PROXY` when the TCP connect was accepted locally in <100 ms (the "first attempt fails" signature).
-  - Computes a **success rate**, mapped to `HEALTHY` (≥ `health_min_success_pct`, default 80), `DEGRADED` (≥ `health_degrade_pct`, default 50), `BROKEN`, or `LINK_DOWN` when the WAN/gateway itself is unreachable.
-  - Keeps a sliding history (`/var/run/pwsentinel/health_history.tsv`, up to `health_history_size` samples) and a consecutive-failure streak used for hysteresis.
-  - Quarantines a probe target that fails while others succeed (TTL 30 min), so one filtered endpoint cannot masquerade as a broken tunnel; at least two targets always stay in rotation.
-  - Writes `/var/run/pwsentinel/health.json` for the LuCI quality card. Exit codes: `0` healthy, `2` degraded, `3` broken, `4` link down.
-- [`failsafe.sh`](../files/usr/share/pwsentinel/failsafe.sh) consumes that verdict:
-  - `LINK_DOWN` is logged as an ISP/LTE fault and **never** blamed on the node.
-  - Failover (`health --failover`) only runs when `health_auto_failover='1'` **and** the low-quality streak reaches `health_confirm_cycles` (default 2); the new node is re-sampled and rolled back if it does not clear the healthy threshold.
-  - The optional last-resort bypass (`failsafe_emergency_disable='1'`, default **off**) disables PassWall 2 only when the tunnel stays broken while the direct link is fine, and always arms a detached timer that re-enables it after `failsafe_recover_after` minutes.
-  - It is a no-op when `pwsentinel.main.enabled='0'`, when PassWall 2 is already disabled, or while a benchmark/apply run holds its PID file.
+`failover_attempt` (with `applied`/`rolled_back`) appears instead when an attempt was made and not kept.
+
+## ACL
+
+`luci-app-pwsentinel.json` grants read access to `pwsentinel` and `passwall2` UCI plus only the specific state files the page reads (benchmark/health JSON and the four job logs, under both `/var/run` and `/tmp/run`), and exec on `/usr/bin/pwsentinel*`. Write access covers `pwsentinel` UCI only — the page never writes PassWall 2 UCI (the root-side scripts do that), and `backup_passwall2.uci` is deliberately not readable through the ACL.
