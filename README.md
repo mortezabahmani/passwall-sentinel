@@ -57,20 +57,59 @@ That installs two cron lines: the benchmark every `check_interval`, and the watc
 
 ## How the pieces fit
 
+The top half is the recommend-then-apply path. The bottom half measures whatever tunnel is live right now; sampling is independent of that order (button, CLI, or cron), and an opted-in failover loops back into `apply.lua` along the right edge.
+
 ```text
-Benchmark (node_bench.lua + dns_bench.lua)
-  node/DNS candidates tested on the WAN interface, outside the active tunnel
-        │  ranking + best_* written to latest_benchmark.json and UCI
-        ▼
-Apply (apply.lua)                      Health (health.lua)
-  snapshot → set node/DoH/direct DNS   probes the ACTIVE tunnel, success rate,
-  → restart PassWall 2                 failure classes, sliding history
-  → verify (2 successes)               │
-  → rollback snapshot on failure       ▼
-                                Watchdog (failsafe.sh, cron)
-                                  act only on confirmed low rate:
-                                  failover (opt-in) → bypass (opt-in, timed)
+  ┌────────────────────────────────────────────┐
+  │  check (node_bench + dns_bench)            │
+  │  WAN iface, outside the active tunnel      │
+  └────────────────────────────────────────────┘
+                         │ ranking + best_*
+                         ▼
+  ┌────────────────────────────────────────────┐
+  │  latest_benchmark.json + UCI best_*        │
+  └────────────────────────────────────────────┘
+                         │ apply: manual, or auto_apply
+                         ▼
+  ┌────────────────────────────────────────────┐
+  │  apply.lua                                 │
+  │  snapshot first; set node / DoH /          │◀─────────────┐
+  │  direct DNS (UDP-verified only)            │              │
+  └────────────────────────────────────────────┘              │
+                         │ commit UCI, restart                │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  restart PassWall 2, then verify           │              │
+  │  ok: keep new node · fail: rollback        │              │
+  └────────────────────────────────────────────┘              │
+                         │ fail: restore snapshot             │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  on verify fail: restore snapshot          │              │
+  │  + restart                                 │              │
+  └────────────────────────────────────────────┘              │
+                         │ previous node live again           │ failover (opt-in)
+                         ▼                                    │ reuses apply path
+  ┌────────────────────────────────────────────┐              │
+  │  active tunnel (live node now)             │              │
+  └────────────────────────────────────────────┘              │
+                         │ probed by                          │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  health.lua                                │              │
+  │  N HTTPS probes, success rate, verdict     │              │
+  │  HEALTHY / DEGRADED / BROKEN / LINK_DOWN   │              │
+  └────────────────────────────────────────────┘              │
+                         │ health.json; exit 0/2/3/4/75       │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  failsafe.sh (cron watchdog)               │              │
+  │  hysteresis on confirmed low rate          │──────────────┘
+  │  LINK_DOWN or exit 75: log only            │
+  └────────────────────────────────────────────┘
 ```
+
+Component flow, not a required sequence — health sampling can run before or after any step above. Based on the current code in `main.lua`, `apply.lua`, `health.lua` and `failsafe.sh`.
 
 ### Benchmark
 

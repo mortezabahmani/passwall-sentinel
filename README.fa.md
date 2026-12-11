@@ -57,20 +57,64 @@ uci commit pwsentinel
 
 ## اجزا چطور به هم وصل می‌شوند
 
+نیمهٔ بالا مسیر پیشنهاد تا اعمال است:
+
+۱. باکس `check` روی اینترفیس WAN و بیرون از تونل فعال، رتبه‌بندی می‌سازد و در `latest_benchmark.json` و UCI می‌نویسد.
+۲. باکس `apply.lua` (دستی از UI/CLI، یا با `auto_apply` داخل خود check) اول اسنپ‌شات می‌گیرد، بعد نود و DoH و DNS مستقیمِ تأییدشده با UDP را ست و PassWall 2 را restart می‌کند؛ اگر verify رد شود، باکس rollback اسنپ‌شات را برمی‌گرداند.
+
+نیمهٔ پایین مستقل از این ترتیب است: `health.lua` هر وقت اجرا شود تونل زنده را پروب می‌کند و `failsafe.sh` فقط روی نرخ پایینِ تأییدشده واکنش نشان می‌دهد؛ failover (فقط در صورت opt-in) از لبهٔ راست برمی‌گردد به همان `apply.lua`.
+
 ```text
-بنچمارک (node_bench.lua + dns_bench.lua)
-  تست کاندیدها روی اینترفیس WAN، بیرون از تونل فعال
-        │  رتبه‌بندی و best_* در latest_benchmark.json و UCI
-        ▼
-اعمال (apply.lua)                    سنجش کیفیت (health.lua)
-  اسنپ‌شات ← ست نود/DoH/DNS مستقیم    پروب تونل فعال، نرخ موفقیت،
-  ← restart پاس‌وال ← تأیید          کلاس خطاها، تاریخچهٔ لغزان
-  ← رول‌بک اسنپ‌شات در صورت شکست          │
-                                         ▼
-                                   دیده‌بان (failsafe.sh، cron)
-                                     فقط روی نرخ پایینِ تأییدشده:
-                                     failover (اختیاری) ← bypass (اختیاری و زمان‌دار)
+  ┌────────────────────────────────────────────┐
+  │  check (node_bench + dns_bench)            │
+  │  WAN iface, outside the active tunnel      │
+  └────────────────────────────────────────────┘
+                         │ ranking + best_*
+                         ▼
+  ┌────────────────────────────────────────────┐
+  │  latest_benchmark.json + UCI best_*        │
+  └────────────────────────────────────────────┘
+                         │ apply: manual, or auto_apply
+                         ▼
+  ┌────────────────────────────────────────────┐
+  │  apply.lua                                 │
+  │  snapshot first; set node / DoH /          │◀─────────────┐
+  │  direct DNS (UDP-verified only)            │              │
+  └────────────────────────────────────────────┘              │
+                         │ commit UCI, restart                │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  restart PassWall 2, then verify           │              │
+  │  ok: keep new node · fail: rollback        │              │
+  └────────────────────────────────────────────┘              │
+                         │ fail: restore snapshot             │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  on verify fail: restore snapshot          │              │
+  │  + restart                                 │              │
+  └────────────────────────────────────────────┘              │
+                         │ previous node live again           │ failover (opt-in)
+                         ▼                                    │ reuses apply path
+  ┌────────────────────────────────────────────┐              │
+  │  active tunnel (live node now)             │              │
+  └────────────────────────────────────────────┘              │
+                         │ probed by                          │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  health.lua                                │              │
+  │  N HTTPS probes, success rate, verdict     │              │
+  │  HEALTHY / DEGRADED / BROKEN / LINK_DOWN   │              │
+  └────────────────────────────────────────────┘              │
+                         │ health.json; exit 0/2/3/4/75       │
+                         ▼                                    │
+  ┌────────────────────────────────────────────┐              │
+  │  failsafe.sh (cron watchdog)               │              │
+  │  hysteresis on confirmed low rate          │──────────────┘
+  │  LINK_DOWN or exit 75: log only            │
+  └────────────────────────────────────────────┘
 ```
+
+بر اساس کد فعلی `main.lua` و `apply.lua` و `health.lua` و `failsafe.sh`؛ ترتیب health یک توالی اجباری نیست و نمونه‌گیری می‌تواند قبل یا بعد از هر قدم بالا انجام شود.
 
 ### بنچمارک
 
