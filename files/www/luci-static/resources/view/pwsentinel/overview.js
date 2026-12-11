@@ -12,6 +12,9 @@ return view.extend({
 			uci.load('pwsentinel').catch(function() { return null; }),
 			fs.read('/var/run/pwsentinel/latest_benchmark.json').catch(function() {
 				return fs.read('/tmp/run/pwsentinel/latest_benchmark.json');
+			}).catch(function() { return null; }),
+			fs.read('/var/run/pwsentinel/health.json').catch(function() {
+				return fs.read('/tmp/run/pwsentinel/health.json');
 			}).catch(function() { return null; })
 		]);
 	},
@@ -26,6 +29,65 @@ return view.extend({
 			} catch(e) {
 				bench_data = null;
 			}
+		}
+
+		var health_data = null;
+		if (data[3]) {
+			try {
+				health_data = JSON.parse(data[3]);
+			} catch(e) {
+				health_data = null;
+			}
+		}
+
+		// Active-path quality card (rate over a sliding window, not one probe)
+		var quality_html = '';
+		if (health_data && health_data.verdict) {
+			var hv = health_data.verdict;
+			var vcolor = (hv === 'HEALTHY') ? '#28a745' :
+				((hv === 'DEGRADED') ? '#ffc107' : ((hv === 'LINK_DOWN') ? '#6c757d' : '#dc3545'));
+			var hrate = health_data.success_rate || 0;
+
+			var spark = '';
+			var hist = health_data.history || [];
+			for (var hi = 0; hi < hist.length; hi++) {
+				var hr = hist[hi].rate || 0;
+				var hc = (hr >= 85) ? '#28a745' : ((hr >= 50) ? '#ffc107' : '#dc3545');
+				spark += '<span title="' + hist[hi].time + ' — ' + hr + '%" style="display:inline-block;width:7px;height:' +
+					Math.max(3, Math.round(hr / 2)) + 'px;background:' + hc +
+					';margin-right:2px;border-radius:1px;vertical-align:bottom;"></span>';
+			}
+
+			var errs = health_data.errors || {};
+			var err_txt = [];
+			for (var ek in errs) { err_txt.push(ek + ' ×' + errs[ek]); }
+
+			var link = health_data.link || {};
+
+			quality_html =
+				'<div style="background:#fff; border:2px solid ' + vcolor + '; border-radius:8px; padding:14px 16px; margin-bottom:16px;">' +
+					'<div style="display:flex; align-items:center; gap:18px; flex-wrap:wrap;">' +
+						'<div style="font-size:2.0em; font-weight:bold; color:' + vcolor + '; line-height:1;">' +
+							hrate + '<small style="font-size:0.4em;">%</small></div>' +
+						'<div>' +
+							'<div style="font-weight:bold; color:' + vcolor + '; font-size:0.95em;">' + hv + '</div>' +
+							'<small style="color:#6c757d;">' + (health_data.success || 0) + '/' + (health_data.probe_count || 0) +
+								' probes ok · streak ' + (health_data.consecutive_failures || 0) + ' · ' + (health_data.timestamp || '') + '</small>' +
+						'</div>' +
+						'<div style="margin-left:auto; text-align:right;">' +
+							'<small style="color:#6c757d;">Link: WAN ' + (link.wan_up ? 'up' : 'down') +
+								' · gateway ' + (link.gateway_ok ? 'ok' : 'unreachable') +
+								' · inet ' + (link.inet_ok ? 'ok' : 'dead') + '</small><br>' +
+							'<small style="color:#6c757d;">' + (err_txt.length ? err_txt.join(' · ') : 'no failures') + '</small>' +
+						'</div>' +
+					'</div>' +
+					'<div style="margin-top:10px;">' + spark +
+						' <small style="color:#adb5bd; margin-left:6px;">last ' + hist.length + ' samples</small></div>' +
+				'</div>';
+		} else {
+			quality_html = '<div class="alert-message" style="margin-bottom:16px;">' +
+				_('No quality sample yet. Click <strong>🩺 Health Check</strong> to measure the real success rate of the active tunnel.') +
+				'</div>';
 		}
 
 		// Current State from PassWall 2 UCI
@@ -58,6 +120,7 @@ return view.extend({
 		// Tabs
 		s.tab('dashboard', _('Dashboard & Live Results'));
 		s.tab('general', _('General Settings'));
+		s.tab('quality', _('Quality & Failover'));
 		s.tab('failsafe', _('Failsafe & Anti-Brick'));
 
 		// --- TAB 1: DASHBOARD ---
@@ -68,7 +131,7 @@ return view.extend({
 				'<span class="badge" style="background:#28a745;color:#fff;padding:3px 8px;border-radius:4px;font-size:0.85em;">Automatic</span>' :
 				'<span class="badge" style="background:#ffc107;color:#000;padding:3px 8px;border-radius:4px;font-size:0.85em;">Manual Approval</span>';
 
-			return '<div style="background:#f8f9fa; border:1px solid #e9ecef; border-radius:8px; padding:16px; margin-bottom:16px;">' +
+			return quality_html + '<div style="background:#f8f9fa; border:1px solid #e9ecef; border-radius:8px; padding:16px; margin-bottom:16px;">' +
 				'<div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:16px;">' +
 					'<div>' +
 						'<strong>Active PassWall 2 Node:</strong><br>' +
@@ -100,6 +163,7 @@ return view.extend({
 		o.cfgvalue = function() {
 			return '<div style="display:flex; gap:10px; margin-bottom:20px; flex-wrap:wrap;">' +
 				'<button class="cbi-button cbi-button-apply" id="btn-run-bench" style="font-weight:bold;">⚡ Run Benchmark Now</button>' +
+				'<button class="cbi-button cbi-button-action" id="btn-run-health" style="font-weight:bold;">🩺 Health Check</button>' +
 				'<button class="cbi-button cbi-button-save" id="btn-apply-rec" style="font-weight:bold;">✅ Apply Recommendation</button>' +
 				'<button class="cbi-button cbi-button-reset" id="btn-rollback" style="font-weight:bold;">⏪ Rollback Snapshot</button>' +
 			'</div>';
@@ -340,12 +404,60 @@ return view.extend({
 		o = s.taboption('failsafe', form.Value, 'direct_interface', _('Direct Interface'), _('Physical WAN interface used for direct benchmarking'));
 		o.default = 'wan';
 
+		o = s.taboption('failsafe', form.ListValue, 'failsafe_check_interval', _('Watchdog Interval'), _('How often the quality sampler runs in the background'));
+		o.value('1m', _('Every 1 Minute'));
+		o.value('2m', _('Every 2 Minutes (Recommended)'));
+		o.value('5m', _('Every 5 Minutes'));
+		o.value('10m', _('Every 10 Minutes'));
+		o.default = '2m';
+
+		// --- TAB 4: QUALITY & FAILOVER ---
+		o = s.taboption('quality', form.Value, 'health_probe_count', _('Probes per Cycle'),
+			_('HTTPS probes through the ACTIVE tunnel each cycle. Four probes already detect a 33% failure rate with high confidence.'));
+		o.datatype = 'range(2,12)';
+		o.default = '4';
+
+		o = s.taboption('quality', form.Value, 'health_min_success_pct', _('Healthy Threshold (%)'),
+			_('Success rate at or above this value is reported as HEALTHY.'));
+		o.datatype = 'range(50,100)';
+		o.default = '85';
+
+		o = s.taboption('quality', form.Value, 'health_degrade_pct', _('Degraded Threshold (%)'),
+			_('Below the healthy threshold but at or above this value is DEGRADED; below it is BROKEN.'));
+		o.datatype = 'range(1,99)';
+		o.default = '50';
+
+		o = s.taboption('quality', form.Value, 'health_confirm_cycles', _('Confirm Cycles'),
+			_('Consecutive low-quality cycles required before any action is taken (hysteresis).'));
+		o.datatype = 'range(1,10)';
+		o.default = '2';
+
+		o = s.taboption('quality', form.Flag, 'health_auto_failover', _('Automatic Failover'),
+			_('Switch to the next candidate node when quality stays low. OFF by default: a failover restarts PassWall 2 and briefly interrupts every client.'));
+		o.default = '0';
+		o.rmempty = false;
+
+		o = s.taboption('quality', form.Value, 'health_targets', _('Probe Targets'),
+			_('Comma separated HTTPS endpoints. A target that fails while others succeed is quarantined for one cycle instead of skewing the rate.'));
+		o.placeholder = 'https://www.gstatic.com/generate_204,https://www.apple.com/library/test/success.html';
+
+		o = s.taboption('quality', form.Value, 'failsafe_recover_after', _('Bypass Recovery (minutes)'),
+			_('If the optional temporary bypass is used, this is when PassWall 2 is automatically re-enabled.'));
+		o.datatype = 'range(1,120)';
+		o.default = '15';
+
+		o = s.taboption('quality', form.Flag, 'failsafe_emergency_disable', _('Allow Temporary Bypass'),
+			_('Last resort only: disable PassWall 2 when the tunnel stays broken while the direct WAN link is fine. Always re-enabled automatically by a detached timer.'));
+		o.default = '0';
+		o.rmempty = false;
+
 		// Attach Event Listeners to Buttons after render
 		var view_node = m.render();
 		view_node.then(function(node) {
 			function setupButtons(root) {
 				if (!root) return;
 				var btnBench = root.querySelector('#btn-run-bench');
+				var btnHealth = root.querySelector('#btn-run-health');
 				var btnApply = root.querySelector('#btn-apply-rec');
 				var btnRollback = root.querySelector('#btn-rollback');
 
@@ -426,6 +538,80 @@ return view.extend({
 							checkPoll();
 						}).catch(function(err) {
 							ui.addNotification(null, E('p', _('Failed to start benchmark: ') + (err.message || err)), 'error');
+							ui.hideModal();
+						});
+					});
+				}
+
+				if (btnHealth && !btnHealth._sentinel_bound) {
+					btnHealth._sentinel_bound = true;
+					btnHealth.addEventListener('click', function(ev) {
+						ev.preventDefault();
+						var hOut = E('pre', {
+							'style': 'max-height:360px; overflow-y:auto; background:#181818; color:#38ef7d; padding:12px; border-radius:6px; font-size:0.85em; font-family:monospace; white-space:pre-wrap; margin-top:10px;'
+						}, _('Sampling the active tunnel...\n'));
+
+						var hStatus = E('p', { 'class': 'spinning' }, _('Sending HTTPS probes through the live PassWall 2 path (a few seconds)...'));
+
+						ui.showModal(_('Measuring Active Path Quality...'), [hStatus, hOut]);
+
+						fs.exec('/usr/bin/pwsentinel', ['start-health']).then(function(res) {
+							if (res && res.code !== 0) {
+								throw new Error(res.stderr || ('Command exited with code ' + res.code));
+							}
+
+							var hTimer = null;
+							var hCount = 0;
+							var hDone = false;
+
+							var hFinish = function() {
+								if (hDone) return;
+								hDone = true;
+								if (hTimer) clearInterval(hTimer);
+								hStatus.className = '';
+								hStatus.innerHTML = '<span style="color:#28a745; font-weight:bold;">✔ ' + _('Quality sample complete.') + '</span>';
+								ui.showModal(_('Health Sample Finished'), [
+									hStatus,
+									hOut,
+									E('div', { 'class': 'right', 'style': 'margin-top:12px;' }, [
+										E('button', {
+											'class': 'btn btn-primary',
+											'click': function() { location.reload(); }
+										}, _('Refresh View'))
+									])
+								]);
+							};
+
+							var hPoll = function() {
+								hCount++;
+								if (!document.body.contains(hOut)) {
+									if (hTimer) clearInterval(hTimer);
+									return;
+								}
+								fs.read('/var/run/pwsentinel/health.log').then(function(logContent) {
+									if (logContent && typeof(logContent) === 'string') {
+										hOut.textContent = logContent.replace('=== __HEALTH_COMPLETE__ ===', '');
+										hOut.scrollTop = hOut.scrollHeight;
+										if (logContent.indexOf('__HEALTH_COMPLETE__') !== -1) {
+											hFinish();
+											return;
+										}
+									}
+
+									if (hCount % 5 === 0 && hCount > 6) {
+										fs.exec('/usr/bin/pwsentinel', ['health-status']).then(function(statusRes) {
+											if (statusRes && statusRes.stdout && statusRes.stdout.trim() === 'IDLE') {
+												hFinish();
+											}
+										}).catch(function() {});
+									}
+								}).catch(function() {});
+							};
+
+							hTimer = setInterval(hPoll, 1000);
+							hPoll();
+						}).catch(function(err) {
+							ui.addNotification(null, E('p', _('Failed to sample quality: ') + (err.message || err)), 'error');
 							ui.hideModal();
 						});
 					});

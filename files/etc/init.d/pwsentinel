@@ -28,7 +28,16 @@ setup_cron() {
 
         mkdir -p /etc/crontabs
         echo "$cron_expr /usr/bin/pwsentinel check >/dev/null 2>&1" >> "$CRON_FILE"
-        echo "*/2 * * * * /usr/bin/pwsentinel failsafe >/dev/null 2>&1" >> "$CRON_FILE"
+
+        # Watchdog cadence honours failsafe_check_interval (1m/2m/5m/10m).
+        local watchdog_expr="*/2 * * * *"
+        case "$(uci -q get pwsentinel.main.failsafe_check_interval)" in
+            1m) watchdog_expr="*/1 * * * *" ;;
+            2m) watchdog_expr="*/2 * * * *" ;;
+            5m) watchdog_expr="*/5 * * * *" ;;
+            10m) watchdog_expr="*/10 * * * *" ;;
+        esac
+        echo "$watchdog_expr /usr/bin/pwsentinel failsafe >/dev/null 2>&1" >> "$CRON_FILE"
         /etc/init.d/cron restart >/dev/null 2>&1
     fi
 }

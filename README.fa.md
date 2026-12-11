@@ -91,8 +91,9 @@ $$\text{Score} = (\text{TTFB} \times 0.5) + (\text{TCP Ping} \times 0.3) + (\tex
 > **سیاست امنیتی DNS داخلی (`use_domestic_as_primary '0'`):** سرویس‌های تحریم‌شکن ایران (شکن، الکترو، 403.online، بگذر، رادار گیم) در یک جدول جداگانه **صرفاً جهت اطلاع** تست می‌شوند و تا زمانی که خودتان گزینه مربوطه را صراحتاً فعال نکنید، به عنوان DNS اصلی یا دایرکت انتخاب نمی‌شوند.
 
 ### ۵. اعمال ایمن با رول‌بک خودکار و دیده‌بان ضد بریک
-* **اعمال ایمن (`apply.lua`):** از `/etc/config/passwall2` نسخه پشتیبان در `/var/run/pwsentinel/backup_passwall2.uci` می‌گیرد، نود و DoH برنده را ست می‌کند، `/etc/init.d/passwall2 restart` را اجرا کرده و بعد از ۴ ثانیه مکث، تا **۲۵ ثانیه** اتصال اینترنت را پایش می‌کند. در صورت عدم پاسخ‌دهی، اسنپ‌شات قبلی را به صورت خودکار برمی‌گرداند.
-* **دیده‌بان اضطراری (`failsafe.sh`):** وقتی سرویس فعال باشد، هر ۲ دقیقه یک‌بار (`*/2 * * * *`) از طریق cron اجرا می‌شود. در **دومین خطای متوالی** تلاش می‌کند با `pwsentinel check --auto` نود سالم جایگزین پیدا کند و در صورت رسیدن به آستانه `failsafe_loss_threshold` (پیش‌فرض ۳)، PassWall 2 را موقتاً غیرفعال کرده و اینترنت مستقیم WAN را وصل می‌کند.
+* **اعمال ایمن (`apply.lua`):** از `/etc/config/passwall2` نسخه پشتیبان در `/var/run/pwsentinel/backup_passwall2.uci` می‌گیرد، نود و DoH برنده را ست می‌کند، `/etc/init.d/passwall2 restart` را اجرا کرده و بعد از ۴ ثانیه مکث، نتیجه را با یک تست **نرخ‌محور** (۲ از ۳ پروب HTTPS) تأیید می‌کند. fallback به HTTP ساده به‌عمد حذف شده چون مسیر TLS شکسته را پنهان می‌کرد. در صورت شکست، اسنپ‌شات قبلی خودکار برمی‌گردد.
+* **سنجش کیفیت مسیر فعال (`health.lua`):** نرخ موفقیت **اتصال‌های جدید** از داخل تونل فعال را اندازه می‌گیرد (پیش‌فرض ۴ پروب HTTPS) و هر خطا را دسته‌بندی می‌کند (`RESET`، `TLS_FAIL`، `TIMEOUT`، `DNS_FAIL` و `_AT_PROXY` وقتی اتصال TCP زیر ۱۰۰ms لوکال پذیرفته شده). تاریخچه لغزان در `/var/run/pwsentinel/health_history.tsv` نگه داشته می‌شود و حکم نهایی `HEALTHY` (≥۸۵٪)، `DEGRADED` (≥۵۰٪)، `BROKEN` یا `LINK_DOWN` (خرابی خود لینک WAN) است.
+* **دیده‌بان نرخ‌محور (`failsafe.sh`):** با بازه `failsafe_check_interval` (پیش‌فرض ۲ دقیقه) اجرا می‌شود و فقط بر اساس نرخ تأییدشده تصمیم می‌گیرد (`health_confirm_cycles`، پیش‌فرض ۲): ابتدا failover محافظت‌شده (فقط با `health_auto_failover='1'`، همراه با نمونه‌گیری مجدد و رول‌بک)، و در آخرین مرحله و تنها با اجازه صریح (`failsafe_emergency_disable='1'`) یک bypass **موقت** که همیشه بعد از `failsafe_recover_after` دقیقه PassWall 2 را دوباره روشن می‌کند. قطعی LTE به‌عنوان `LINK_DOWN` گزارش می‌شود و هرگز باعث تغییر نود نمی‌شود.
 
 ---
 
@@ -161,9 +162,11 @@ sh install.sh
 | `pwsentinel test-nodes` | تست اختصاصی نودهای PassWall 2 |
 | `pwsentinel test-dns` | تست اختصاصی ۵۰ ارائه‌دهنده DNS روی WAN خام |
 | `pwsentinel status` | نمایش وضعیت فعلی PassWall 2 و آخرین نتایج پیشنهادی |
-| `pwsentinel apply` | اعمال نود و DoH پیشنهادی با اسنپ‌شات و تست سلامت ۲۵ ثانیه |
+| `pwsentinel apply` | اعمال نود و DoH پیشنهادی با اسنپ‌شات و تست سلامت نرخ‌محور (۲ از ۳) |
 | `pwsentinel rollback` | بازگردانی فایل پشتیبان `/var/run/pwsentinel/backup_passwall2.uci` |
-| `pwsentinel failsafe` | اجرای دستی یک سیکل پایش سلامت ضد بریک |
+| `pwsentinel health [--json\|--quiet\|--failover]` | اندازه‌گیری نرخ موفقیت واقعی تونل فعال و دسته‌بندی خطاها (کد خروج ۰/۲/۳/۴) |
+| `pwsentinel failsafe` | اجرای دستی یک سیکل دیده‌بان نرخ‌محور |
+| `pwsentinel start-health` / `health-status` | اجرا و بررسی وضعیت سنجش کیفیت در پس‌زمینه |
 | `pwsentinel start-bench` / `bench-status` | اجرا و بررسی وضعیت بنچمارک پس‌زمینه |
 | `pwsentinel start-apply` / `apply-status` | اجرا و بررسی وضعیت اعمال تنظیمات پس‌زمینه |
 | `pwsentinel version` | نمایش نسخه برنامه |
@@ -183,8 +186,17 @@ config settings 'main'
     option direct_interface 'wan'          # اینترفیس فیزیکی WAN برای bindtodevice
     option bypass_mark '255'               # کلید تنظیم علامت فایروال
     option failsafe_enabled '1'            # فعال‌سازی سوئیچ اضطراری ضد بریک
-    option failsafe_check_interval '2m'    # متادیتای بازه چک دیده‌بان
-    option failsafe_loss_threshold '3'     # تعداد خطای متوالی پیش از غیرفعال‌سازی اضطراری
+    option failsafe_check_interval '2m'    # بازه دیده‌بان: 1m, 2m, 5m, 10m
+    option failsafe_loss_threshold '3'     # تعداد سیکل‌های کم‌کیفیت تأییدشده پیش از bypass اختیاری
+    option failsafe_emergency_disable '0'  # خاموش: بدون اجازه شما PassWall 2 غیرفعال نمی‌شود
+    option failsafe_recover_after '15'     # دقیقه‌های بازگشت خودکار پس از bypass
+    option health_probe_count '4'          # تعداد پروب HTTPS در هر سیکل از تونل فعال
+    option health_min_success_pct '85'     # نرخ مساوی یا بالاتر = HEALTHY
+    option health_degrade_pct '50'         # نرخ مساوی یا بالاتر = DEGRADED، پایین‌تر = BROKEN
+    option health_confirm_cycles '2'       # هیسترزیس: تعداد سیکل پیش از هر اقدام
+    option health_history_size '720'       # طول تاریخچه لغزان
+    option health_auto_failover '0'        # خاموش: فقط گزارش؛ failover سرویس را restart می‌کند
+    option health_targets 'https://cp.cloudflare.com/generate_204,https://www.google.com/generate_204,https://connectivitycheck.gstatic.com/generate_204'
     option use_domestic_as_primary '0'     # روی ۰ نگه دارید تا DNS داخلی اصلی نشود
 ```
 

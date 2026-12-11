@@ -91,8 +91,12 @@ Audits 40 international resolvers and 10 Iranian anti-sanction resolvers across 
 > **Strict Primary DNS Policy (`use_domestic_as_primary '0'`):** Iranian domestic resolvers (Shecan, Electro, 403.online, Begzar, Radar Game) are audited in a dedicated **Reference Only** table. Unless you explicitly enable `use_domestic_as_primary`, Sentinel strictly refuses to set domestic resolvers as primary or direct DNS, preventing ISP tampering and SSL breakage.
 
 ### 5. Safe Apply, Armed Rollback & Anti-Brick Failsafe
-* **Safe Apply (`apply.lua`):** Snapshots `/etc/config/passwall2` to `/var/run/pwsentinel/backup_passwall2.uci`, updates `passwall2.rulenode.default_node` and `passwall2.@global[0].remote_dns_doh`, runs `/etc/init.d/passwall2 restart`, waits 4 seconds, and actively checks external HTTP connectivity for up to **25 seconds**. If health verification fails, it automatically restores the UCI snapshot and reloads PassWall 2.
-* **Emergency Watchdog (`failsafe.sh`):** Runs every 2 minutes via cron (`*/2 * * * *`) when `enabled='1'` and `failsafe_enabled='1'`. On **failure #2**, it triggers a proactive auto-failover (`pwsentinel check --auto`). On reaching `failsafe_loss_threshold` (default `3` consecutive failures), it sets `passwall2.@global[0].enabled='0'` and reloads PassWall 2 to restore direct WAN access so you are never locked out.
+* **Safe Apply (`apply.lua`):** Snapshots `/etc/config/passwall2` to `/var/run/pwsentinel/backup_passwall2.uci`, updates `passwall2.rulenode.default_node` and `passwall2.@global[0].remote_dns_doh`, runs `/etc/init.d/passwall2 restart`, waits 4 seconds, and verifies the result with a **rate-based** check (2 of 3 HTTPS probes must succeed within 25 s). A plain-HTTP fallback is deliberately **not** used, because it hides a broken TLS path. On failure it restores the UCI snapshot and reloads PassWall 2.
+* **Quality Sampler (`health.lua`):** Measures the success rate of new connections through the **active** tunnel (default 4 HTTPS probes) instead of a single request, classifies failures (`RESET`, `TLS_FAIL`, `TIMEOUT`, `DNS_FAIL`, plus `_AT_PROXY` when the connection was accepted locally in under 100 ms) and keeps a sliding history. Verdicts: `HEALTHY` (≥85%), `DEGRADED` (≥50%), `BROKEN`, or `LINK_DOWN` when the WAN/gateway itself is down.
+* **Rate-Based Watchdog (`failsafe.sh`):** Runs per `failsafe_check_interval` (default 2 minutes) when `enabled='1'` and `failsafe_enabled='1'`. It acts only on a confirmed low success-rate (`health_confirm_cycles`, default 2): first a guarded failover when `health_auto_failover='1'` (re-sampled and rolled back if the new node is still bad), and only as an opt-in last resort (`failsafe_emergency_disable='1'`) a **temporary** bypass that always re-enables PassWall 2 after `failsafe_recover_after` minutes. A dead LTE link is reported as `LINK_DOWN` and never triggers a node change.
+
+### 6. Sliding-Window Truth vs. Single-Shot Checks
+The classic failure mode this project now avoids: a node that fails 30–75% of *new* connections still answers one `curl` often enough to look healthy, so a single-probe watchdog both misses real breakage and trips on noise. The sampler therefore stores every cycle in `/var/run/pwsentinel/health_history.tsv`, renders the last 20 samples as a sparkline in LuCI, and drives decisions from the rate plus a consecutive-failure streak (hysteresis). If a probe target is filtered by the ISP regardless of node health, it is quarantined for 30 minutes so the measured rate keeps reflecting the tunnel.
 
 ---
 
@@ -170,9 +174,11 @@ Because a full 170+ node & 50-DNS audit takes ~90–120 seconds—and a full `/e
 | `pwsentinel test-nodes` | Benchmark PassWall 2 nodes only |
 | `pwsentinel test-dns` | Benchmark 50 DNS providers over direct WAN only |
 | `pwsentinel status` | Show current PassWall 2 state, DNS policy, and saved recommendations |
-| `pwsentinel apply` | Apply saved recommendations with UCI backup & 25s health check |
+| `pwsentinel apply` | Apply saved recommendations with UCI backup & rate-based (2-of-3) health check |
 | `pwsentinel rollback` | Restore `/var/run/pwsentinel/backup_passwall2.uci` and reload PassWall 2 |
-| `pwsentinel failsafe` | Execute one watchdog connectivity check cycle |
+| `pwsentinel health [--json\|--quiet\|--failover]` | Sample the **active** tunnel's success rate and classify failures (exit `0`/`2`/`3`/`4`) |
+| `pwsentinel failsafe` | Execute one rate-based watchdog cycle |
+| `pwsentinel start-health` / `health-status` | Detached background quality sampler & PID status (`RUNNING`/`IDLE`) |
 | `pwsentinel start-bench` / `bench-status` | Detached background benchmark runner & PID status (`RUNNING`/`IDLE`) |
 | `pwsentinel start-apply` / `apply-status` | Detached background apply runner & PID status (`RUNNING`/`IDLE`) |
 | `pwsentinel version` | Print version string |
@@ -192,8 +198,17 @@ config settings 'main'
     option direct_interface 'wan'          # Physical WAN interface for bindtodevice/--interface
     option bypass_mark '255'               # Reserved firewall mark option
     option failsafe_enabled '1'            # Enable anti-brick watchdog recovery
-    option failsafe_check_interval '2m'    # Failsafe interval metadata
-    option failsafe_loss_threshold '3'     # Consecutive failures before disabling PassWall 2
+    option failsafe_check_interval '2m'    # Watchdog cadence: 1m, 2m, 5m, 10m
+    option failsafe_loss_threshold '3'     # Confirmed low-quality cycles before an opt-in bypass
+    option failsafe_emergency_disable '0'  # OFF: never bypass PassWall 2 unless you opt in
+    option failsafe_recover_after '15'     # Minutes before a bypass is automatically reverted
+    option health_probe_count '4'          # HTTPS probes per cycle through the ACTIVE tunnel
+    option health_min_success_pct '85'     # >= this rate is HEALTHY
+    option health_degrade_pct '50'         # >= this rate is DEGRADED, below is BROKEN
+    option health_confirm_cycles '2'       # Hysteresis: cycles before any action
+    option health_history_size '720'       # Sliding history length (samples)
+    option health_auto_failover '0'        # OFF: report only; a failover restarts PassWall 2
+    option health_targets 'https://cp.cloudflare.com/generate_204,https://www.google.com/generate_204,https://connectivitycheck.gstatic.com/generate_204'
     option use_domestic_as_primary '0'     # Keep 0 to block domestic DNS as primary
 ```
 

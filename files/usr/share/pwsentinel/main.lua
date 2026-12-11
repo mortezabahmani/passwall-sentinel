@@ -132,6 +132,14 @@ if action == "check" then
     uci:set("pwsentinel", "main", "last_run_time", os.date("%Y-%m-%d %H:%M:%S"))
     uci:commit("pwsentinel")
 
+    -- Immediate quality reading of the ACTIVE path (success rate, not one probe).
+    local health_mod = require("pwsentinel.health")
+    local hres = health_mod.run({ quiet = true })
+    if hres and hres.payload then
+        print(string.format("\n--- ACTIVE PATH QUALITY: %d%% (%s) ---",
+            hres.rate or 0, hres.verdict or "?"))
+    end
+
     -- Check auto-apply
     local force_auto = (opt == "--auto")
     if force_auto or auto_apply == "1" then
@@ -196,4 +204,18 @@ elseif action == "test-nodes" then
 elseif action == "test-dns" then
     local use_dom = uci:get("pwsentinel", "main", "use_domestic_as_primary") or "0"
     dns_bench.run({ allow_domestic_as_primary = (use_dom == "1") })
+
+elseif action == "health" then
+    -- Active quality sampling of the live tunnel (read-only unless --failover).
+    local hopts = { json = false, quiet = false, failover = false }
+    for i = 2, #arg do
+        if arg[i] == "--json" then hopts.json = true
+        elseif arg[i] == "--quiet" then hopts.quiet = true
+        elseif arg[i] == "--failover" then hopts.failover = true end
+    end
+    local health = require("pwsentinel.health")
+    local res = health.run(hopts)
+    if not res then os.exit(1) end
+    if res.skipped then os.exit(0) end
+    os.exit(res.code or 0)
 end

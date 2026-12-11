@@ -4,6 +4,36 @@ All notable engineering changes, bug fixes, and architectural improvements to **
 
 ---
 
+## [1.1.0] — 2026-12-11 (Active Path Quality Sampler & Rate-Based Watchdog)
+
+Field finding that motivated this release: on a single CDN-fronted node, **50–75% of new connections died 0.2 s after a successful TCP connect** (`Recv failure: Connection reset by peer`), while the LTE link itself was perfect (0% ICMP loss, 14 h uptime, MTU 1500). Sentinel reported "healthy" because every check was single-shot, and a plain-HTTP fallback masked the broken TLS path.
+
+### Added
+- **`health.lua` — Active Path Quality Sampler:**
+  - Sends `health_probe_count` HTTPS probes per cycle through the **live** tunnel (not a direct-WAN handshake), so it measures client experience.
+  - Classifies failures as `RESET`, `TLS_FAIL`, `TIMEOUT`, `DNS_FAIL`, `EMPTY_REPLY`, and appends `_AT_PROXY` when the TCP connect was accepted locally in under 100 ms — the exact "first attempt fails" signature.
+  - Verdicts: `HEALTHY` (≥ `health_min_success_pct`), `DEGRADED` (≥ `health_degrade_pct`), `BROKEN`, and `LINK_DOWN` when the WAN/gateway itself is down (so a dead LTE link is never blamed on the node).
+  - Sliding history (`health_history.tsv`, `health_history_size` samples) plus a consecutive-failure streak for hysteresis; `/var/run/pwsentinel/health.json` feeds the UI.
+  - Target quarantine with a 30-minute TTL: an endpoint that is filtered regardless of node health cannot masquerade as a broken tunnel, and at least two targets always stay in rotation.
+  - CLI: `pwsentinel health [--json|--quiet|--failover]`, exit codes `0`/`2`/`3`/`4`; `start-health`/`health-status` background runner.
+- **LuCI Quality card (`overview.js`):** success-rate gauge, verdict badge, link status, failure breakdown, and a sparkline of the last 20 samples; plus a new **Quality & Failover** tab and a `🩺 Health Check` button.
+
+### Changed
+- **`failsafe.sh` rewritten to be rate-based with hysteresis:** acts only after `health_confirm_cycles` confirmed low-quality cycles, verifies a failover by re-sampling and rolls back if it does not clear the healthy threshold, and is a no-op while `enabled='0'`, while PassWall 2 is already disabled, or while a benchmark/apply PID is alive.
+- **Watchdog cadence now honours `failsafe_check_interval`** (`1m`/`2m`/`5m`/`10m`) instead of the previously hardcoded `*/2`.
+- `check` now also records one quality sample so a benchmark run reports the active path's real success rate.
+
+### Fixed
+- **`apply.lua` health verification:** replaced the single request (with a plain-HTTP fallback that hid TLS breakage) with a rate-based 2-of-3 HTTPS check against reliable endpoints.
+- **Permanent lockout risk:** the old watchdog set `passwall2.@global[0].enabled='0'` and never re-enabled it. The bypass is now opt-in (`failsafe_emergency_disable`, default `0`) and always arms a detached timer that restores proxying after `failsafe_recover_after` minutes.
+- Running the full benchmark from the 2-minute watchdog is gone (it was slow and overlapped itself); failover now reuses the last ranking.
+
+### Safety
+- The sampler takes a PID lock, so cron and UI runs cannot overlap.
+- Default configuration is **report-only**: `health_auto_failover='0'` and `failsafe_emergency_disable='0'`.
+
+---
+
 ## [1.0.1] — 2026-12-03 (Documentation, Reliability & Async UI Hardening)
 
 ### Fixed

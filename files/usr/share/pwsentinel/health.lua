@@ -1,0 +1,588 @@
+-- passwall-sentinel - Active Quality Sampler
+--
+-- The existing modules answer "which node looks fastest?" (node_bench) and
+-- "is there any connectivity at all?" (single curl in apply/failsafe). Both are
+-- single-shot: on a flaky node a single probe is a coin flip, so the watchdog
+-- either misses a broken tunnel or trips on a transient failure.
+--
+-- This module answers a different question: "what share of NEW connections
+-- through the ACTIVE PassWall 2 path actually succeed right now?".
+--
+-- It samples N HTTPS requests through the live tunnel, classifies every failure
+-- (RST / TLS / timeout / DNS) and keeps a short sliding history so decisions can
+-- be made on a rate with hysteresis instead of one request.
+--
+-- Read-only by default: it never touches PassWall 2 unless --failover is passed
+-- AND pwsentinel.main.health_auto_failover='1'.
+
+local uci = require("uci").cursor()
+
+local M = {}
+
+local STATE_DIR   = "/var/run/pwsentinel"
+local HEALTH_JSON = STATE_DIR .. "/health.json"
+local HISTORY     = STATE_DIR .. "/health_history.tsv"
+local STREAK_FILE = STATE_DIR .. "/health_streak"
+local QUARANTINE  = STATE_DIR .. "/health_quarantine"
+local LOCK_DIR    = STATE_DIR .. "/health.lock"
+
+local CONNECT_TIMEOUT = 4
+local MAX_TIME        = 6
+local QUARANTINE_TTL  = 1800   -- seconds a flaky target stays out of the sample
+
+-- Endpoints chosen to be reachable through the tunnel from this region; a
+-- target that is filtered regardless of node health would otherwise be
+-- mistaken for a broken tunnel (quarantine handles the rest).
+local DEFAULT_TARGETS = {
+    "https://cp.cloudflare.com/generate_204",
+    "https://www.google.com/generate_204",
+    "https://connectivitycheck.gstatic.com/generate_204"
+}
+
+-- ---------------------------------------------------------------------------
+-- small helpers
+-- ---------------------------------------------------------------------------
+
+local function sh_ok(cmd)
+    local rc = os.execute(cmd)
+    return rc == 0 or rc == true
+end
+
+local function read_file(path)
+    local f = io.open(path, "r")
+    if not f then return nil end
+    local s = f:read("*a")
+    f:close()
+    return s
+end
+
+local function write_file(path, data)
+    local f = io.open(path, "w")
+    if not f then return false end
+    f:write(data)
+    f:close()
+    return true
+end
+
+local function trim(s)
+    -- note: the extra parentheses drop gsub's second return value (match count),
+    -- otherwise tonumber(trim(x)) would receive it as a numeric base.
+    return ((s or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function split(s, sep)
+    local out = {}
+    if not s or s == "" then return out end
+    for part in (s .. sep):gmatch("(.-)" .. sep) do
+        out[#out + 1] = part
+    end
+    return out
+end
+
+local function json_escape(s)
+    s = tostring(s)
+    s = s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\r', "\\r"):gsub('\t', "\\t")
+    return s
+end
+
+local function to_json(val)
+    local t = type(val)
+    if t == "table" then
+        local is_array = true
+        for k, _ in pairs(val) do
+            if type(k) ~= "number" then is_array = false; break end
+        end
+        local parts = {}
+        if is_array then
+            for _, v in ipairs(val) do parts[#parts + 1] = to_json(v) end
+            return "[" .. table.concat(parts, ",") .. "]"
+        end
+        for k, v in pairs(val) do
+            parts[#parts + 1] = string.format('"%s":%s', json_escape(k), to_json(v))
+        end
+        return "{" .. table.concat(parts, ",") .. "}"
+    elseif t == "number" then
+        return tostring(val)
+    elseif t == "boolean" then
+        return val and "true" or "false"
+    elseif t == "string" then
+        return '"' .. json_escape(val) .. '"'
+    end
+    return "null"
+end
+
+-- ---------------------------------------------------------------------------
+-- lock (avoids two cron cycles / a UI run overlapping each other)
+-- ---------------------------------------------------------------------------
+
+local function pid_alive(pid)
+    local n = tonumber(pid)
+    if not n or n <= 0 then return false end
+    return sh_ok(string.format("kill -0 %d 2>/dev/null", n))
+end
+
+local function acquire_lock()
+    sh_ok("mkdir -p " .. STATE_DIR)
+    if not sh_ok("mkdir " .. LOCK_DIR .. " 2>/dev/null") then
+        local pid = trim(read_file(LOCK_DIR .. "/pid") or "")
+        if pid_alive(pid) then
+            return false, "busy"
+        end
+        sh_ok("rm -rf " .. LOCK_DIR)
+        if not sh_ok("mkdir " .. LOCK_DIR .. " 2>/dev/null") then
+            return false, "busy"
+        end
+    end
+    -- write the pid exactly once, after it is known (avoids a window where a
+    -- timestamp could be mistaken for a pid by a concurrent run)
+    local pid = nil
+    local f = io.open("/proc/self/stat", "r")
+    if f then
+        local line = f:read("*l") or ""
+        f:close()
+        pid = line:match("^(%d+)")
+    end
+    write_file(LOCK_DIR .. "/pid", (pid or os.time()) .. "\n")
+    return true
+end
+
+local function release_lock()
+    sh_ok("rm -rf " .. LOCK_DIR)
+end
+
+-- ---------------------------------------------------------------------------
+-- probing
+-- ---------------------------------------------------------------------------
+
+local function classify(rc, code, conn_s, tls_s)
+    rc = tonumber(rc) or -1
+    if rc == 0 and code ~= "000" and code ~= "" then
+        return "OK"
+    end
+
+    local labels = {
+        ["6"]  = "DNS_FAIL",
+        ["7"]  = "CONNECT_REFUSED",
+        ["28"] = "TIMEOUT",
+        ["35"] = "TLS_FAIL",
+        ["52"] = "EMPTY_REPLY",
+        ["55"] = "SEND_FAIL",
+        ["56"] = "RESET"
+    }
+    local label = labels[tostring(rc)] or ("ERR_" .. tostring(rc))
+
+    -- A sub-100ms TCP connect followed by an immediate failure means the
+    -- connection was accepted locally (PassWall 2 redirect) and the outbound
+    -- dial died. That is the "first attempt fails" signature.
+    local conn = tonumber(conn_s) or 0
+    local tls = tonumber(tls_s) or 0
+    if tls == 0 and conn > 0 and conn < 0.1 then
+        label = label .. "_AT_PROXY"
+    end
+
+    return label
+end
+
+local function probe(url)
+    local cmd = string.format(
+        "out=$(curl -s -o /dev/null -m %d --connect-timeout %d " ..
+        "-w '%%{http_code}|%%{time_connect}|%%{time_appconnect}|%%{time_total}' '%s' 2>/dev/null); " ..
+        "rc=$?; echo \"$out|$rc\"",
+        MAX_TIME, CONNECT_TIMEOUT, url)
+
+    local f = io.popen(cmd)
+    local raw = f and f:read("*a") or ""
+    if f then f:close() end
+    raw = trim(raw:gsub("[\r\n]+", ""))
+
+    local p = split(raw, "|")
+    local code  = trim(p[1] or "")
+    local conn  = tonumber(p[2]) or 0
+    local tls   = tonumber(p[3]) or 0
+    local total = tonumber(p[4]) or 0
+    local rc    = tonumber(p[5]) or -1
+
+    return {
+        url = url,
+        code = code,
+        connect_ms = math.floor(conn * 1000 + 0.5),
+        tls_ms = math.floor(tls * 1000 + 0.5),
+        total_ms = math.floor(total * 1000 + 0.5),
+        rc = rc,
+        state = classify(rc, code, conn, tls),
+        ok = (rc == 0 and code ~= "000" and code ~= "")
+    }
+end
+
+-- ---------------------------------------------------------------------------
+-- direct-WAN baseline (separates "my LTE/ISP is down" from "the node is bad")
+-- ---------------------------------------------------------------------------
+
+local function baseline()
+    local gw = ""
+    local f = io.popen("ip -4 route show default 2>/dev/null | awk 'NR==1{print $3}'")
+    if f then gw = trim(f:read("*a") or ""); f:close() end
+
+    local wan_state = "unknown"
+    local g = io.popen("ubus call network.interface.wan status 2>/dev/null")
+    if g then
+        local s = g:read("*a") or ""
+        g:close()
+        if s:find('"up"%s*:%s*true') then wan_state = "up"
+        elseif s:find('"up"%s*:%s*false') then wan_state = "down" end
+    end
+
+    local gw_ok = false
+    if gw ~= "" then
+        gw_ok = sh_ok(string.format("ping -c 2 -W 2 %s >/dev/null 2>&1", gw))
+    end
+
+    -- ICMP is not redirected by PassWall 2 (accept_icmp=0), so this is a real
+    -- link-level check, independent of the tunnel.
+    local inet_ok = sh_ok("ping -c 2 -W 2 1.1.1.1 >/dev/null 2>&1")
+
+    local link_up
+    if wan_state == "down" then
+        link_up = false
+    elseif wan_state == "up" then
+        link_up = (gw == "") and inet_ok or gw_ok
+    else
+        -- ubus unavailable: trust the gateway (or ICMP when the gateway is unknown)
+        link_up = (gw == "") and inet_ok or gw_ok
+    end
+
+    return {
+        wan_up = link_up,
+        wan_state = wan_state,
+        gateway = gw,
+        gateway_ok = gw_ok,
+        inet_ok = inet_ok
+    }
+end
+
+-- ---------------------------------------------------------------------------
+-- target quarantine: a target that fails while others work is a bad target,
+-- not a bad tunnel. Skipped for one cycle, then re-evaluated.
+-- ---------------------------------------------------------------------------
+
+local function load_quarantine()
+    local set = {}
+    local now = os.time()
+    for _, line in ipairs(split(read_file(QUARANTINE) or "", "\n")) do
+        local url, ts = line:match("^(.-)\t(%d+)$")
+        if url and (now - (tonumber(ts) or 0)) < QUARANTINE_TTL then
+            set[url] = tonumber(ts)
+        end
+    end
+    return set
+end
+
+-- ---------------------------------------------------------------------------
+-- history
+-- ---------------------------------------------------------------------------
+
+local function load_history(max)
+    local rows = {}
+    for _, line in ipairs(split(read_file(HISTORY) or "", "\n")) do
+        line = trim(line)
+        if line ~= "" then
+            local c = split(line, "\t")
+            if #c >= 6 then
+                rows[#rows + 1] = {
+                    time = c[1], ok = tonumber(c[2]) or 0, total = tonumber(c[3]) or 0,
+                    rate = tonumber(c[4]) or 0, verdict = c[5], node = c[6]
+                }
+            end
+        end
+    end
+    while #rows > max do table.remove(rows, 1) end
+    return rows
+end
+
+local function save_history(rows, max)
+    while #rows > max do table.remove(rows, 1) end
+    local out = {}
+    for _, r in ipairs(rows) do
+        out[#out + 1] = string.format("%s\t%d\t%d\t%d\t%s\t%s",
+            r.time, r.ok, r.total, r.rate, r.verdict, r.node or "-")
+    end
+    write_file(HISTORY, table.concat(out, "\n") .. "\n")
+end
+
+-- ---------------------------------------------------------------------------
+-- failover (only on explicit request)
+-- ---------------------------------------------------------------------------
+
+local function pick_next_node(current_id)
+    local raw = read_file(STATE_DIR .. "/latest_benchmark.json")
+    if not raw then return nil, "no benchmark report" end
+
+    -- minimal scan: the report is machine generated, ids are plain words
+    local best
+    for block in raw:gmatch('{[^{}]-"id"%s*:%s*"([%w_%-]+)"[^{}]-}') do
+        if block ~= current_id then best = block end
+    end
+    -- prefer nodes explicitly marked OK
+    for block in raw:gmatch('{[^{}]-"id"%s*:%s*"([%w_%-]+)"[^{}]-"status"%s*:%s*"OK"[^{}]-}') do
+        if block ~= current_id then return block, nil end
+    end
+    return best, nil
+end
+
+local function sample(probe_count, targets)
+    local quarantine = load_quarantine()
+    local usable = {}
+    for _, t in ipairs(targets) do
+        if not quarantine[t] then usable[#usable + 1] = t end
+    end
+    if #usable == 0 then usable = targets end
+
+    local samples = {}
+    local ok_n, total_n = 0, 0
+    for i = 1, probe_count do
+        local url = usable[((i - 1) % #usable) + 1]
+        local r = probe(url)
+        samples[#samples + 1] = r
+        total_n = total_n + 1
+        if r.ok then ok_n = ok_n + 1 end
+    end
+
+    -- refresh quarantine for the next cycle: a target that fails while others
+    -- work is a bad target, not a bad tunnel. Entries expire after the TTL so a
+    -- blocked site cannot permanently shrink the sample.
+    local per_target = {}
+    for _, s in ipairs(samples) do
+        local e = per_target[s.url] or { ok = 0, total = 0 }
+        e.total = e.total + 1
+        if s.ok then e.ok = e.ok + 1 end
+        per_target[s.url] = e
+    end
+    local working = 0
+    for _, e in pairs(per_target) do
+        if e.ok > 0 then working = working + 1 end
+    end
+
+    local now_ts = os.time()
+    local next_q = {}
+    for url, ts in pairs(quarantine) do
+        if (now_ts - ts) < QUARANTINE_TTL then next_q[url] = ts end
+    end
+    for url, e in pairs(per_target) do
+        if e.ok > 0 then next_q[url] = nil end
+    end
+
+    -- Only blame a target when the path as a whole is mostly working and the
+    -- target had a fair chance; otherwise the tunnel is the problem, not the site.
+    local global_rate = total_n > 0 and ((ok_n * 100) / total_n) or 0
+    for url, e in pairs(per_target) do
+        if e.ok == 0 and e.total >= 2 and working > 0 and global_rate >= 60 then
+            next_q[url] = now_ts
+        end
+    end
+
+    -- Always keep at least two targets in rotation, even if one is filtered.
+    local function active_count(q)
+        local n = 0
+        for _, t in ipairs(targets) do
+            if not q[t] then n = n + 1 end
+        end
+        return n
+    end
+    while active_count(next_q) < 2 do
+        local oldest, oldest_ts
+        for url, ts in pairs(next_q) do
+            if not oldest_ts or ts < oldest_ts then oldest, oldest_ts = url, ts end
+        end
+        if not oldest then break end
+        next_q[oldest] = nil
+    end
+
+    local lines = {}
+    for url, ts in pairs(next_q) do
+        lines[#lines + 1] = string.format("%s\t%d", url, ts)
+    end
+    table.sort(lines)
+    write_file(QUARANTINE, #lines > 0 and (table.concat(lines, "\n") .. "\n") or "")
+
+    return samples, ok_n, total_n
+end
+
+-- ---------------------------------------------------------------------------
+-- main entry
+-- ---------------------------------------------------------------------------
+
+function M.run(opts)
+    opts = opts or {}
+
+    local probe_count = tonumber(uci:get("pwsentinel", "main", "health_probe_count")) or 4
+    local min_ok      = tonumber(uci:get("pwsentinel", "main", "health_min_success_pct")) or 85
+    local deg_ok      = tonumber(uci:get("pwsentinel", "main", "health_degrade_pct")) or 50
+    local hist_max    = tonumber(uci:get("pwsentinel", "main", "health_history_size")) or 720
+
+    local targets_raw = uci:get("pwsentinel", "main", "health_targets")
+    local targets = {}
+    if targets_raw and trim(targets_raw) ~= "" then
+        for _, t in ipairs(split(targets_raw, ",")) do
+            t = trim(t)
+            if t ~= "" then targets[#targets + 1] = t end
+        end
+    end
+    if #targets == 0 then targets = DEFAULT_TARGETS end
+
+    local locked, why = acquire_lock()
+    if not locked then
+        if opts.json then
+            print(to_json({ ok = false, skipped = true, reason = why or "busy" }))
+        elseif not opts.quiet then
+            print("health: another sampler run is in progress, skipping.")
+        end
+        return { ok = false, skipped = true, code = 0 }
+    end
+
+    local node_id = uci:get("passwall2", "rulenode", "default_node") or "None"
+    local node_name = node_id ~= "None" and (uci:get("passwall2", node_id, "remarks") or node_id) or "None"
+
+    local samples, ok_n, total_n = sample(probe_count, targets)
+    local base = baseline()
+
+    local rate = total_n > 0 and math.floor((ok_n * 100) / total_n + 0.5) or 0
+
+    local verdict
+    if not base.wan_up or not base.gateway_ok then
+        verdict = "LINK_DOWN"          -- the LTE/ISP side, not the node
+    elseif rate >= min_ok then
+        verdict = "HEALTHY"
+    elseif rate >= deg_ok then
+        verdict = "DEGRADED"
+    else
+        verdict = "BROKEN"
+    end
+
+    local prev_streak = tonumber(trim(read_file(STREAK_FILE) or "0")) or 0
+    local streak = 0
+    if verdict == "HEALTHY" then
+        streak = 0
+    elseif verdict == "LINK_DOWN" then
+        streak = prev_streak               -- link outages are counted by the link, not here
+    else
+        streak = prev_streak + 1
+    end
+    write_file(STREAK_FILE, tostring(streak) .. "\n")
+
+    local errors = {}
+    for _, s in ipairs(samples) do
+        if not s.ok then
+            errors[s.state] = (errors[s.state] or 0) + 1
+        end
+    end
+
+    local history = load_history(hist_max)
+    local now = os.date("%Y-%m-%d %H:%M:%S")
+    history[#history + 1] = {
+        time = now, ok = ok_n, total = total_n, rate = rate,
+        verdict = verdict, node = node_id
+    }
+    save_history(history, hist_max)
+
+    local recent = {}
+    for i = math.max(1, #history - 19), #history do
+        recent[#recent + 1] = history[i]
+    end
+
+    local payload = {
+        ok = true,
+        timestamp = now,
+        node = { id = node_id, name = node_name },
+        probe_count = total_n,
+        success = ok_n,
+        success_rate = rate,
+        verdict = verdict,
+        consecutive_failures = streak,
+        thresholds = { healthy = min_ok, degraded = deg_ok },
+        link = base,
+        errors = errors,
+        samples = samples,
+        history = recent
+    }
+
+    write_file(HEALTH_JSON, to_json(payload) .. "\n")
+
+    local code = 0
+    if verdict == "DEGRADED" then code = 2
+    elseif verdict == "BROKEN" then code = 3
+    elseif verdict == "LINK_DOWN" then code = 4 end
+
+    -- Optional automatic failover: explicit request and explicit config gate.
+    local auto_ok = (uci:get("pwsentinel", "main", "health_auto_failover") or "0") == "1"
+    local confirm = tonumber(uci:get("pwsentinel", "main", "health_confirm_cycles")) or 2
+    local did_failover = false
+
+    if opts.failover and auto_ok and (verdict == "BROKEN" or verdict == "DEGRADED")
+       and streak >= confirm and base.wan_up and base.gateway_ok then
+        local apply_mod = require("pwsentinel.apply")
+        local next_id, err = pick_next_node(node_id)
+        if next_id then
+            if not opts.json then
+                print(string.format(
+                    "[health] quality %d%% (%s) on %s -> switching to %s",
+                    rate, verdict, node_id, next_id))
+            end
+            apply_mod.apply(next_id, nil, nil, nil)
+            -- re-sample on the new path to decide whether to keep it
+            local s2, ok2, tot2 = sample(probe_count, targets)
+            local rate2 = tot2 > 0 and math.floor((ok2 * 100) / tot2 + 0.5) or 0
+            if rate2 < min_ok then
+                if not opts.json then
+                    print(string.format("[health] new path only %d%% -> rolling back", rate2))
+                end
+                apply_mod.restore_backup()
+            else
+                did_failover = true
+                payload.failover = { from = node_id, to = next_id, rate_after = rate2 }
+                code = 0
+            end
+        elseif not opts.json then
+            print("[health] failover skipped: " .. tostring(err))
+        end
+    end
+
+    if opts.json then
+        print(to_json(payload))
+    elseif not opts.quiet then
+        print("--- PASSWALL SENTINEL: ACTIVE PATH QUALITY ---")
+        print(string.format("Node:        %s (%s)", node_name, node_id))
+        print(string.format("Probes:      %d/%d succeeded (%d%%)", ok_n, total_n, rate))
+        print(string.format("Verdict:     %s%s", verdict,
+            streak > 0 and string.format(" (consecutive: %d)", streak) or ""))
+        print(string.format("Link:        wan_up=%s gateway=%s(%s) inet=%s",
+            tostring(base.wan_up), base.gateway ~= "" and base.gateway or "?",
+            tostring(base.gateway_ok), tostring(base.inet_ok)))
+        if next(errors) then
+            local parts = {}
+            for k, v in pairs(errors) do parts[#parts + 1] = string.format("%s=%d", k, v) end
+            table.sort(parts)
+            print("Failures:    " .. table.concat(parts, " "))
+        end
+        for _, s in ipairs(samples) do
+            print(string.format("  %-4s %-18s conn=%4dms tls=%5dms  %s",
+                s.ok and "OK" or "FAIL", s.state, s.connect_ms, s.tls_ms,
+                s.url:gsub("^https?://", "")))
+        end
+        if verdict == "LINK_DOWN" then
+            print("Note: the LTE/WAN link itself is down - this is not a node problem.")
+        elseif verdict ~= "HEALTHY" then
+            print("Note: direct WAN is fine, so the loss is on the proxy path.")
+        end
+    end
+
+    release_lock()
+    return { code = code, verdict = verdict, rate = rate, failover = did_failover, payload = payload }
+end
+
+function M.latest()
+    local raw = read_file(HEALTH_JSON)
+    if not raw then return nil end
+    return raw
+end
+
+return M

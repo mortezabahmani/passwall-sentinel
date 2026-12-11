@@ -10,17 +10,21 @@ Usage: pwsentinel <command> [options]
 
 Commands:
     check           Run full isolated benchmark (Nodes + 50 DNS)
+    health          Sample real success rate of the active tunnel (RST/TLS/timeout aware)
     test-nodes      Benchmark PassWall 2 nodes in isolated mode
     test-dns        Benchmark 50 DNS providers (Direct WAN)
     status          Display current PassWall 2 state and latest recommendations
     apply           Apply the best recommended node and DNS with armed rollback
     rollback        Revert PassWall 2 to previous safety snapshot
-    failsafe        Run emergency connectivity check
+    failsafe        Run rate-based connectivity watchdog
     version         Show version information
 
 Options:
     --auto          Force auto-apply regardless of UCI config
     --quiet         Minimal output (ideal for cron jobs)
+    --json          Machine-readable output (health only)
+    --failover      Allow health to switch node if quality stays low (requires
+                    pwsentinel.main.health_auto_failover=1)
 EOF
 }
 
@@ -79,6 +83,37 @@ case "$1" in
             echo "IDLE"
         fi
         ;;
+    health)
+        shift
+        lua /usr/share/pwsentinel/main.lua health "$@"
+        ;;
+    start-health)
+        STATE_DIR="/var/run/pwsentinel"
+        mkdir -p "$STATE_DIR"
+        LOG_FILE="${STATE_DIR}/health.log"
+        PID_FILE="${STATE_DIR}/health.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "ALREADY_RUNNING"
+            exit 0
+        fi
+        echo "=== Health Sample Initiated: $(date) ===" > "$LOG_FILE"
+        (
+            lua /usr/share/pwsentinel/main.lua health >> "$LOG_FILE" 2>&1
+            echo "" >> "$LOG_FILE"
+            echo "=== __HEALTH_COMPLETE__ ===" >> "$LOG_FILE"
+            rm -f "$PID_FILE"
+        ) </dev/null >/dev/null 2>&1 &
+        echo $! > "$PID_FILE"
+        echo "OK"
+        ;;
+    health-status)
+        PID_FILE="/var/run/pwsentinel/health.pid"
+        if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE" 2>/dev/null)" 2>/dev/null; then
+            echo "RUNNING"
+        else
+            echo "IDLE"
+        fi
+        ;;
     check|test-nodes|test-dns|status|apply)
         lua /usr/share/pwsentinel/main.lua "$1" "$2"
         ;;
@@ -97,7 +132,7 @@ case "$1" in
         /bin/sh "${SHARE_DIR}/failsafe.sh"
         ;;
     version)
-        echo "passwall-sentinel v1.0.0 (OpenWrt/APK/OPKG compatible)"
+        echo "passwall-sentinel v1.1.0 (OpenWrt/APK/OPKG compatible)"
         ;;
     *)
         show_help

@@ -13,8 +13,9 @@ This document provides a technical breakdown of every module, OpenWrt integratio
 | [`files/usr/share/pwsentinel/node_bench.lua`](../files/usr/share/pwsentinel/node_bench.lua) | `/usr/share/pwsentinel/node_bench.lua` | Two-phase PassWall 2 node tester (TCP/Jitter via `bindtodevice` + ephemeral SOCKS5 TTFB) |
 | [`files/usr/share/pwsentinel/dns_bench.lua`](../files/usr/share/pwsentinel/dns_bench.lua) | `/usr/share/pwsentinel/dns_bench.lua` | Direct WAN 50-DNS auditor (UDP 53 poison check, TCP 53 poll, DoH 443 curl) |
 | [`files/usr/share/pwsentinel/dns_list.lua`](../files/usr/share/pwsentinel/dns_list.lua) | `/usr/share/pwsentinel/dns_list.lua` | Curated Lua table of 40 foreign + 10 Iranian domestic resolvers |
-| [`files/usr/share/pwsentinel/apply.lua`](../files/usr/share/pwsentinel/apply.lua) | `/usr/share/pwsentinel/apply.lua` | Atomic UCI snapshot backup, PassWall 2 config update/restart, 25s health verifier, rollback |
-| [`files/usr/share/pwsentinel/failsafe.sh`](../files/usr/share/pwsentinel/failsafe.sh) | `/usr/share/pwsentinel/failsafe.sh` | Cron-driven watchdog with failure-2 auto-failover and threshold emergency bypass |
+| [`files/usr/share/pwsentinel/apply.lua`](../files/usr/share/pwsentinel/apply.lua) | `/usr/share/pwsentinel/apply.lua` | Atomic UCI snapshot backup, PassWall 2 config update/restart, rate-based health verifier (2-of-3 HTTPS probes), rollback |
+| [`files/usr/share/pwsentinel/health.lua`](../files/usr/share/pwsentinel/health.lua) | `/usr/share/pwsentinel/health.lua` | Active-path quality sampler: N HTTPS probes through the live tunnel, RST/TLS/timeout classification, sliding success-rate history, optional guarded failover |
+| [`files/usr/share/pwsentinel/failsafe.sh`](../files/usr/share/pwsentinel/failsafe.sh) | `/usr/share/pwsentinel/failsafe.sh` | Rate-based watchdog with hysteresis: acts only on confirmed low success-rate, never leaves PassWall 2 disabled |
 | [`files/etc/config/pwsentinel`](../files/etc/config/pwsentinel) | `/etc/config/pwsentinel` | OpenWrt UCI configuration & latest saved winner metadata |
 | [`files/etc/init.d/pwsentinel`](../files/etc/init.d/pwsentinel) | `/etc/init.d/pwsentinel` | Procd trigger & cron job installer (`/etc/crontabs/root`) |
 | [`files/usr/share/luci/menu.d/luci-app-pwsentinel.json`](../files/usr/share/luci/menu.d/luci-app-pwsentinel.json) | `/usr/share/luci/menu.d/luci-app-pwsentinel.json` | Registers `Services -> PassWall Sentinel` in LuCI (`order: 55`) |
@@ -134,12 +135,20 @@ Tests all 50 resolvers in [`dns_list.lua`](../files/usr/share/pwsentinel/dns_lis
 
 ---
 
-## 7. Scheduler & Anti-Brick Watchdog (`init.d` + `failsafe.sh`)
+## 7. Scheduler, Quality Sampler & Anti-Brick Watchdog (`init.d` + `health.lua` + `failsafe.sh`)
 
-- [`/etc/init.d/pwsentinel`](../files/etc/init.d/pwsentinel) configures `/etc/crontabs/root` cleanly without spawning a competing procd polling loop (preventing race conditions with `failsafe_count`):
+- [`/etc/init.d/pwsentinel`](../files/etc/init.d/pwsentinel) configures `/etc/crontabs/root` cleanly without spawning a competing procd polling loop (preventing race conditions):
   - Periodic benchmark per `check_interval` (`1h`, `2h`, `6h`, `12h`, `1d` at 04:00, `1w` Sunday 04:00).
-  - Watchdog health check every 2 minutes (`*/2 * * * * /usr/bin/pwsentinel failsafe >/dev/null 2>&1`).
-- [`failsafe.sh`](../files/usr/share/pwsentinel/failsafe.sh) probes `https://www.google.com/generate_204` then `http://www.apple.com/library/test/success.html`:
-  - Success resets `failsafe_count` to `0` and deletes `failsafe_triggered`.
-  - At `COUNT == 2`, runs `/usr/bin/pwsentinel check --auto` to fail over to a healthy node before hitting the kill threshold.
-  - At `COUNT >= failsafe_loss_threshold` (default `3`), disables PassWall 2 (`uci set passwall2.@global[0].enabled='0' && uci commit passwall2`), reloads PassWall 2, and resets `failsafe_count` to `0`.
+  - Watchdog per `failsafe_check_interval` (`1m`, `2m` default, `5m`, `10m`).
+- [`health.lua`](../files/usr/share/pwsentinel/health.lua) is the sampling engine:
+  - Sends `health_probe_count` HTTPS probes (default 4) through the **live** tunnel, so it measures what clients actually experience rather than a direct-WAN TCP handshake.
+  - Classifies every failure: `RESET`, `TLS_FAIL`, `TIMEOUT`, `DNS_FAIL`, `EMPTY_REPLY`, and appends `_AT_PROXY` when the TCP connect was accepted locally in <100 ms (the "first attempt fails" signature).
+  - Computes a **success rate**, mapped to `HEALTHY` (≥ `health_min_success_pct`, default 85), `DEGRADED` (≥ `health_degrade_pct`, default 50), `BROKEN`, or `LINK_DOWN` when the WAN/gateway itself is unreachable.
+  - Keeps a sliding history (`/var/run/pwsentinel/health_history.tsv`, up to `health_history_size` samples) and a consecutive-failure streak used for hysteresis.
+  - Quarantines a probe target that fails while others succeed (TTL 30 min), so one filtered endpoint cannot masquerade as a broken tunnel; at least two targets always stay in rotation.
+  - Writes `/var/run/pwsentinel/health.json` for the LuCI quality card. Exit codes: `0` healthy, `2` degraded, `3` broken, `4` link down.
+- [`failsafe.sh`](../files/usr/share/pwsentinel/failsafe.sh) consumes that verdict:
+  - `LINK_DOWN` is logged as an ISP/LTE fault and **never** blamed on the node.
+  - Failover (`health --failover`) only runs when `health_auto_failover='1'` **and** the low-quality streak reaches `health_confirm_cycles` (default 2); the new node is re-sampled and rolled back if it does not clear the healthy threshold.
+  - The optional last-resort bypass (`failsafe_emergency_disable='1'`, default **off**) disables PassWall 2 only when the tunnel stays broken while the direct link is fine, and always arms a detached timer that re-enables it after `failsafe_recover_after` minutes.
+  - It is a no-op when `pwsentinel.main.enabled='0'`, when PassWall 2 is already disabled, or while a benchmark/apply run holds its PID file.
