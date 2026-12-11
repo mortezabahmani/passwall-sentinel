@@ -77,7 +77,7 @@ Apply (apply.lua)                      Health (health.lua)
 `node_bench.lua` runs in two phases:
 
 - **Phase 1** opens two non-blocking TCP connections to every node endpoint, bound to `direct_interface` (default `wan`) with `SO_BINDTODEVICE`, and records average RTT and jitter (`|rtt2 − rtt1|`).
-- **Phase 2** deep-tests the fastest candidates through a temporary SOCKS5 listener that PassWall 2 itself starts (`app.sh run_socks` on `127.0.0.1`, per-process port), and measures real time-to-first-byte. It keeps going until `max_nodes_to_test` working nodes are found or `max_nodes_to_test × 6` candidates have been tried.
+- **Phase 2** deep-tests the fastest candidates through a temporary SOCKS5 listener that PassWall 2 itself starts (`app.sh run_socks` on `127.0.0.1`, per-process port), and measures real time-to-first-byte. It keeps going until `max_nodes_to_test` working nodes are found or `max_nodes_to_test × 6` candidates have been tried. Candidates are deep-tested in ping-plus-CPU-penalty order, so light transports (ws/raw/httpupgrade) are tested before grpc/xhttp/h3 — on CDN subscriptions ping alone would burn the whole budget on heavy transports.
 
 Each working candidate gets a composite score. Lower is better.
 

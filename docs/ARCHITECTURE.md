@@ -43,6 +43,7 @@ Exported: `encode(value)`, `write_file(path, value)`.
 `run({iface, max_candidates, quiet})` → `{best_node, candidates, total_nodes, reachable_nodes}` (or `nil, err`).
 
 - Phase 1: two `nixio` non-blocking connects bound to `iface` (`bindtodevice`), 1500 ms poll, average RTT and `|Δ|` jitter.
+- Phase 2 order is `tcp_rtt + cpu_penalty` (the same penalty as scoring), so light transports are deep-tested before grpc/xhttp/h3 instead of pure ping order — on CDN subscriptions every endpoint answers in ~115-125 ms and ping alone spends the whole attempt budget on heavy transports.
 - Phase 2: for each candidate, `app.sh run_socks` on a **per-process** port (`48950 + pid % 10000`) with a per-process flag (`url_test_<id>_<pid>`), wait until the listener accepts (poll, max ~3 s — a fixed `sleep 1` mis-scored slow starts), curl for TTFB, then kill exactly that flag's processes. Per-process port+flag is what makes overlapping UI/cron/CLI runs safe: no shared listener to measure the wrong node through, no cross-run kills.
 - Input filter: sections of type `nodes` with address/port/remarks, excluding the `examplenode` placeholder (by section name or `Example…` remark), traffic-info remarks (`…/1TB` style), and the `rulenode` shunt node. Legitimate names containing "Front"/"Game" are no longer dropped.
 - If nothing passes Phase 2, candidates are returned as `TCP_ONLY` for display and `best_node` stays **nil** — an unverified node is never persisted as the recommendation or auto-applied.

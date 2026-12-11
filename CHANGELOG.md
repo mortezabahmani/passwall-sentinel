@@ -4,6 +4,19 @@ All notable engineering changes, bug fixes, and architectural improvements to **
 
 ---
 
+## [1.1.2] — 2026-12-11 (Deep-test wait fix & Phase-2 ordering)
+
+Regression in 1.1.1, caught by the first real benchmark after it: every deep test failed and the log filled with `sleep: invalid number '0.2'`. BusyBox `sleep` on this platform rejects fractional seconds, so the new listener-wait loop spun through all 15 probes in milliseconds and `curl` hit a port that was not listening yet (instant `ECONNREFUSED`, no 3 s connect wait on localhost). The wait now polls with whole-second sleeps (probe → `sleep 1` → probe, ~3 s max).
+
+Also from the same benchmark log:
+
+- **Phase 2 now deep-tests in ping + CPU-penalty order.** On CDN subscriptions every endpoint answers in ~115–125 ms, so pure ping order spent all 30 attempts on grpc/xhttp/h3 nodes before reaching any ws/raw node. Those heavy transports also fail structurally here: the config PassWall 2 generates for them is rejected by this sing-box build (`log.loglevel: unknown field`), so no listener ever comes up. Light transports are now tested first; the winner is still chosen by the unchanged composite score.
+- **Stale winner cleared:** a benchmark with no deep-test winner now clears `best_node_id`/`best_node_name`, and the dashboard prefers the latest report (showing "No healthy node passed the deep test") instead of resurrecting the previous run's winner. `TCP_ONLY` rows no longer display a ping-based pseudo-score in the composite column.
+
+Verified live on the router after the fix: benchmark completes, finds 5 deep-tested candidates (best: Rightel WS trojan), no `sleep` errors in the log.
+
+---
+
 ## [1.1.1] — 2026-12-11 (Correctness audit fixes & documentation rewrite)
 
 Found by a full read-through of the code after the 1.1.0 field report ("quality stuck at 75%"). Fixes are ordered by blast radius; nothing here changes a working PassWall 2 configuration by itself — scheduling and automatic actions stay opt-in, and a fresh install now ships with `enabled='0'`.

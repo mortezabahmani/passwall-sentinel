@@ -49,12 +49,14 @@ end
 
 local function wait_for_listen(port)
     -- app.sh needs a moment to bring the ephemeral SOCKS listener up; a fixed
-    -- sleep scored healthy nodes as FAIL on slow ARM starts.
-    for _ = 1, 15 do
-        if probe_tcp_once("127.0.0.1", port, nil, 200) then return true end
-        os.execute("sleep 0.2")
+    -- sleep scored healthy nodes as FAIL on slow ARM starts. BusyBox sleep on
+    -- this platform rejects fractional seconds ("sleep: invalid number"), so
+    -- poll with whole-second sleeps: probe, sleep 1, probe, sleep 1, probe.
+    for _ = 1, 3 do
+        if probe_tcp_once("127.0.0.1", port, nil, 250) then return true end
+        os.execute("sleep 1")
     end
-    return false
+    return probe_tcp_once("127.0.0.1", port, nil, 250) ~= nil
 end
 
 local function deep_test_node(node_id)
@@ -181,8 +183,18 @@ function M.run(opts)
         end
     end
 
-    -- Sort active nodes by TCP RTT
-    table.sort(active_nodes, function(a, b) return a.tcp_rtt < b.tcp_rtt end)
+    -- Sort reachable nodes by ping, then deep-test in ping+penalty order.
+    -- All CDN endpoints answer in roughly the same RTT range, so sorting by
+    -- ping alone spends the attempt budget on heavy transports (grpc/xhttp/h3)
+    -- that dominate the top of the list. Adding the same CPU penalty used in
+    -- scoring tests light transports first; the winner is still chosen by the
+    -- composite score below.
+    local function phase2_order_key(n)
+        return n.tcp_rtt + calculate_protocol_penalty(n)
+    end
+    table.sort(active_nodes, function(a, b)
+        return phase2_order_key(a) < phase2_order_key(b)
+    end)
 
     -- 3. Phase 2: Deep test candidates until we reach target working nodes
     local target_working = math.min(max_candidates, #active_nodes)

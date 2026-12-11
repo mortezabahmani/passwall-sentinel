@@ -118,6 +118,12 @@ if action == "check" then
     if node_res.best_node then
         uci:set("pwsentinel", "main", "best_node_id", node_res.best_node.id)
         uci:set("pwsentinel", "main", "best_node_name", node_res.best_node.remarks)
+    else
+        -- No deep-test winner this run: clear a stale recommendation from an
+        -- earlier benchmark instead of letting the dashboard keep showing it
+        -- as the current winner.
+        uci:set("pwsentinel", "main", "best_node_id", "")
+        uci:set("pwsentinel", "main", "best_node_name", "")
     end
     if dns_res.best_doh then
         uci:set("pwsentinel", "main", "best_doh_url", dns_res.best_doh.doh)

@@ -126,10 +126,21 @@ return view.extend({
 		var current_doh = uci.get('passwall2', '@global[0]', 'remote_dns_doh') || 'None';
 
 		// Sentinel Proposed State (from UCI or latest benchmark JSON fallback)
-		var best_node_name = uci.get('pwsentinel', 'main', 'best_node_name') ||
-			(bench_data && bench_data.best_node ? bench_data.best_node.remarks : 'Pending First Check');
-		var best_node_id = uci.get('pwsentinel', 'main', 'best_node_id') ||
-			(bench_data && bench_data.best_node ? bench_data.best_node.id : 'None');
+		// Prefer the latest benchmark report: after a run with no winner it
+		// says so explicitly instead of resurrecting the previous UCI winner.
+		var best_node_name, best_node_id;
+		if (bench_data && bench_data.timestamp) {
+			if (bench_data.best_node) {
+				best_node_name = bench_data.best_node.remarks || 'Unknown';
+				best_node_id = bench_data.best_node.id || 'None';
+			} else {
+				best_node_name = _('No healthy node passed the deep test');
+				best_node_id = 'None';
+			}
+		} else {
+			best_node_name = uci.get('pwsentinel', 'main', 'best_node_name') || 'Pending First Check';
+			best_node_id = uci.get('pwsentinel', 'main', 'best_node_id') || 'None';
+		}
 		var best_doh = uci.get('pwsentinel', 'main', 'best_doh_url') ||
 			(bench_data && bench_data.best_doh ? bench_data.best_doh.doh : 'None');
 		var best_direct = uci.get('pwsentinel', 'main', 'best_direct_dns') ||
@@ -209,7 +220,7 @@ return view.extend({
 			var html = '<div style="margin-top:20px;">';
 
 			// --- TABLE 1: TOP 5 NODE BENCHMARK RANKINGS ---
-			html += '<h3>🏆 Top Candidate Nodes Ranking (Tested 100% via Direct WAN)</h3>';
+			html += '<h3>🏆 Top Candidate Nodes Ranking</h3><p style="color:#6c757d;margin-bottom:8px;">Phase 1 (ping/jitter) runs directly on WAN; Phase 2 measures real TTFB through an ephemeral SOCKS5 listener per node. Rows marked FAIL/TCP_ONLY never passed a deep test, so their score is not comparable.</p>';
 			html += '<div class="table" style="width:100%; overflow-x:auto;">' +
 				'<table class="table cbi-section-table" style="width:100%;">' +
 				'<tr class="tr cbi-section-table-titles">' +
@@ -244,7 +255,7 @@ return view.extend({
 						'<td class="td">' + (typeof(n.tcp_rtt) === 'number' ? n.tcp_rtt.toFixed(1) + ' ms' : 'N/A') + '</td>' +
 						'<td class="td">' + (typeof(n.jitter) === 'number' ? n.jitter.toFixed(1) + ' ms' : '< 1 ms') + '</td>' +
 						'<td class="td">' + (typeof(n.ttfb) === 'number' ? n.ttfb.toFixed(1) + ' ms' : esc(n.ttfb || 'N/A')) + '</td>' +
-						'<td class="td">' + (typeof(n.score) === 'number' ? n.score.toFixed(1) : 'N/A') + '</td>' +
+						'<td class="td">' + (typeof(n.score) === 'number' && n.status === 'OK' ? n.score.toFixed(1) : '—') + '</td>' +
 						'<td class="td">' + status_badge + '</td>' +
 					'</tr>';
 				}

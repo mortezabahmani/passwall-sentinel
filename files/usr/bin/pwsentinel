@@ -152,7 +152,7 @@ case "$1" in
         /bin/sh "${SHARE_DIR}/failsafe.sh"
         ;;
     version)
-        echo "passwall-sentinel v1.1.1 (OpenWrt/APK/OPKG compatible)"
+        echo "passwall-sentinel v1.1.2 (OpenWrt/APK/OPKG compatible)"
         ;;
     *)
         show_help >&2
