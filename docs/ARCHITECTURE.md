@@ -102,6 +102,13 @@ Rate-based watchdog. It takes its own `mkdir` lock, refuses to run while a bench
 
 The init script maintains cron only. `setup_cron` removes lines invoking `/usr/bin/pwsentinel` (not any line merely containing the word), writes the benchmark line (`check_interval`) and watchdog line (`failsafe_check_interval`), and reloads cron **including when disabled** — otherwise turning the app off in LuCI left a scheduled benchmark running. Unknown interval values fall back to the defaults with a log line.
 
+### Shared modules: `state`, `net`, `defaults`, `config_migrate`
+
+- `state.lua` owns every path under `/var/run/pwsentinel/` and `/etc/pwsentinel/` plus atomic text writes (temp file + rename). `main`, `health` and `apply` import their constants and helpers from it instead of re-declaring them.
+- `net.lua` owns the probes: `probe_tcp_once` (used by both `node_bench` Phase 1 and the `dns_bench` TCP-53 check), `curl_fields` (timing fields for the health sampler) and `classify_curl` (curl exit code -> failure label). `nixio` is required lazily inside the probe so the pure classifier can be unit-tested without OpenWrt.
+- `defaults.lua` is the single source of truth for UCI defaults. Lua fallbacks read from it, the installer fills missing UCI keys from it (`config_migrate.merge`), and `scripts/check.sh` fails if the shipped UCI file, the LuCI form defaults or the `failsafe.sh` fallback literals drift from it.
+- `config_migrate.lua` takes a UCI cursor (so it is testable with a fake): `merge` adds missing keys without touching existing values, `prune_dead` removes `test_direct_dns`/`top_dns_count`/`bypass_mark`. The installer backs up the current config to `/etc/pwsentinel/config-backup-<timestamp>.uci` before running it, and syntax-checks every shipped Lua/shell file (preflight) before copying anything.
+
 ## Async LuCI model
 
 Two hard limits shape the UI: `uhttpd` kills CGI after 60 s (`script_timeout`), and `rpcd` waits up to 30 s for a spawned child's pipes to close (`UBUS_STATUS_TIMEOUT`).

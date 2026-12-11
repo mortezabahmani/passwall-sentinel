@@ -102,6 +102,13 @@ Failover ‏(`--failover` + `health_auto_failover='1'` + ‏streak ≥ ‏`healt
 
 init script فقط cron را نگه می‌دارد. `setup_cron` خطوطی را که `/usr/bin/pwsentinel` را صدا می‌زنند حذف می‌کند (نه هر خطی که صرفاً این کلمه را دارد)، خط بنچمارک (`check_interval`) و خط دیده‌بان (`failsafe_check_interval`) را می‌نویسد و cron را **از جمله وقتی app خاموش است** reload می‌کند — وگرنه خاموش‌کردن اپ در LuCI یک بنچمارک زمان‌بندی‌شده را در حال اجرا رها می‌کرد. مقادیر بازهٔ ناشناخته با یک خط لاگ به پیش‌فرض برمی‌گردند.
 
+### ماژول‌های مشترک: ‏`state`، ‏`net`، ‏`defaults`، ‏`config_migrate`
+
+- ‏`state.lua` مالک همهٔ مسیرهای زیر ‏`/var/run/pwsentinel/` و ‏`/etc/pwsentinel/` است، به‌همراه نوشتن اتمیک متن (فایل موقت + rename). ماژول‌های ‏`main`، ‏`health` و ‏`apply` ثابت‌ها و helperهایشان را از همین‌جا می‌گیرند به‌جای اینکه دوباره تعریفشان کنند.
+- ‏`net.lua` مالک پروب‌هاست: ‏`probe_tcp_once` (که هم فاز ۱ در ‏`node_bench` و هم چک ‏TCP 53 در ‏`dns_bench` از آن استفاده می‌کنند)، ‏`curl_fields` (فیلدهای تایمینگ برای سمپلر health) و ‏`classify_curl` (نگاشت exit code مربوط به curl به برچسب خطا). ‏`nixio` به‌صورت lazy داخل خود پروب require می‌شود تا classifier خالص بدون OpenWrt تست واحد داشته باشد.
+- ‏`defaults.lua` تنها منبع حقیقت پیش‌فرض‌های UCI است. fallbackهای Lua از همین جدول خوانده می‌شوند، installer کلیدهای غایب UCI را از همین پر می‌کند (‏`config_migrate.merge`) و ‏`scripts/check.sh` اگر فایل UCI shipped، پیش‌فرض‌های فرم LuCI یا literalهای fallback در ‏`failsafe.sh` از آن منحرف شده باشند fail می‌شود.
+- ‏`config_migrate.lua` یک کرسر UCI می‌گیرد (پس با یک کرسر جعلی قابل تست است): ‏`merge` کلیدهای غایب را اضافه می‌کند بدون دست‌زدن به مقادیر موجود، و ‏`prune_dead` آپشن‌های ‏`test_direct_dns`/`top_dns_count`/`bypass_mark` را حذف می‌کند. installer قبل از اجرایش از کانفیگ فعلی در ‏`/etc/pwsentinel/config-backup-<timestamp>.uci` بکاپ می‌گیرد و قبل از کپی هر چیزی، سینتکس همهٔ فایل‌های Lua/shell shipped را با preflight چک می‌کند.
+
 ## مدل async رابط LuCI
 
 دو محدودیت سخت UI را شکل می‌دهند: ‏`uhttpd` بعد از ۶۰ ثانیه CGI را می‌کشد (`script_timeout`) و `rpcd` تا ۳۰ ثانیه منتظر بسته‌شدن پایپ‌های فرزند می‌ماند (`UBUS_STATUS_TIMEOUT`).

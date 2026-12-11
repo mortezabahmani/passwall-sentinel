@@ -4,6 +4,13 @@ All notable engineering changes, bug fixes, and architectural improvements to **
 
 ---
 
+## [1.1.0] — 2026-12-11 (Documentation sync)
+
+- README (EN/FA), ARCHITECTURE (EN/FA) and TROUBLESHOOTING (EN/FA) brought up to date with the 1.0 refactor: installer preflight/config-backup/smoke test and tarball install, the shared `state`/`net`/`defaults`/`config_migrate` modules, the defaults-consistency check, and the local (no GitHub Actions) release flow. `scripts/release.sh` now also pushes a newly created tag. No functional change to the installed runtime behaviour from 1.0.
+- LuCI: the domestic-resolvers table heading is English-only now (`Domestic Iranian Resolvers (Anti-Sanction Services - Reference Only)`).
+
+---
+
 ## [1.0.0] — 2026-12-11 (Refactor: shared modules, hardened installer, tests & CI)
 
 Structural release. First tagged release; supersedes today's 1.1.x development builds. No intended behaviour change beyond the fixes in 1.1.1/1.1.2, which are included. License unchanged (CC BY-NC-SA 4.0).

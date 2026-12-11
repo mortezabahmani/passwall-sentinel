@@ -16,7 +16,7 @@ Nothing is compiled and no Python or Node runs on the router.
 
 ## Quick start
 
-Install from a cloned checkout on the router. `install.sh` must run inside the repository — running the script on its own, without `./files`, fails with a message instead of half-installing.
+Install from a cloned checkout or an extracted release tarball on the router. `install.sh` must run inside the extracted tree — running the script on its own, without `./files`, fails with a message instead of half-installing. No git? Download the tarball from the [latest release](https://github.com/mortezabahmani/passwall-sentinel/releases/latest), extract it on the router, and run the same command inside it.
 
 ```sh
 git clone https://github.com/mortezabahmani/passwall-sentinel.git
@@ -24,7 +24,7 @@ cd passwall-sentinel
 sh install.sh
 ```
 
-What it does: copies the CLI, Lua modules, init script, RPCD ACL and LuCI view into place; creates `/etc/pwsentinel/` for persistent backups; keeps any UCI values you already have and only fills in options that are missing; removes three options that never had an effect (`test_direct_dns`, `top_dns_count`, `bypass_mark`); then enables the service and clears the LuCI caches.
+What it does, in order: preflight syntax-checks every Lua module and shell script before copying anything; backs up an existing `/etc/config/pwsentinel` to `/etc/pwsentinel/config-backup-<timestamp>.uci`; copies the CLI, Lua modules, init script, RPCD ACL and LuCI view into place and creates `/etc/pwsentinel/` for persistent backups; keeps any UCI values you already have and only fills in options that are missing (from `defaults.lua`, via `config_migrate.lua`); removes three options that never had an effect (`test_direct_dns`, `top_dns_count`, `bypass_mark`); enables the service, clears the LuCI caches, and smoke-tests `pwsentinel version`.
 
 A fresh install has `pwsentinel.main.enabled='0'`, so nothing is scheduled yet. Open **Services → PassWall Sentinel** in LuCI and:
 
@@ -228,7 +228,7 @@ config settings 'main'
     option best_direct_dns_protocol ''
 ```
 
-Values are clamped to sane ranges in code (probe count 2–12, percentages ordered degrade < healthy, and so on), so a typo in UCI degrades to a default instead of a false `BROKEN` verdict.
+Values are clamped to sane ranges in code (probe count 2–12, percentages ordered degrade < healthy, and so on), so a typo in UCI degrades to a default instead of a false `BROKEN` verdict. The shipped defaults live in `files/usr/share/pwsentinel/defaults.lua` (`scripts/check.sh` verifies they, this file, the LuCI form defaults and the `failsafe.sh` fallbacks all agree).
 
 ## State files
 
@@ -243,7 +243,7 @@ Runtime state lives in `/var/run/pwsentinel/` (tmpfs — gone on reboot, by desi
 | `benchmark.log/.pid`, `apply.log/.pid`, `health.log/.pid`, `rollback.log/.pid` | background job logs and LuCI polling |
 | `failsafe_triggered` | marker while an emergency bypass is active |
 
-Persistent files: `/etc/pwsentinel/backup_passwall2.uci` (+ `.prev.uci`) and `/etc/config/.pwsentinel_bypass` (only while a bypass is active).
+Persistent files: `/etc/pwsentinel/backup_passwall2.uci` (+ `.prev.uci`), `/etc/config/.pwsentinel_bypass` (only while a bypass is active), and `/etc/pwsentinel/config-backup-<timestamp>.uci` (the installer's backup of your previous pwsentinel UCI).
 
 ## Limits worth knowing
 
@@ -257,6 +257,7 @@ Persistent files: `/etc/pwsentinel/backup_passwall2.uci` (+ `.prev.uci`) and `/e
 
 - [Architecture](docs/ARCHITECTURE.md) — module interfaces, JSON schemas, locks, ACL.
 - [Troubleshooting](docs/TROUBLESHOOTING.md) — permission errors, stale cards, `LINK_DOWN` vs `BROKEN`, bypass recovery, rollback problems.
+- [Contributing](CONTRIBUTING.md) — `scripts/check.sh` and the unit tests, how releases are cut locally (no GitHub Actions), and router-testing cautions.
 
 ## License
 

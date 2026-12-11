@@ -16,7 +16,7 @@
 
 ## شروع سریع
 
-نصب از داخل یک checkout کلون‌شده روی خود روتر انجام می‌شود. `install.sh` باید داخل مخزن اجرا شود؛ اگر `./files` نباشد با یک پیام خطای صریح متوقف می‌شود، نه اینکه نصف‌کاره نصب کند.
+نصب از داخل یک checkout کلون‌شده یا یک tarball ریلیزِ استخراج‌شده روی خود روتر انجام می‌شود. `install.sh` باید داخل همان درخت استخراج‌شده اجرا شود؛ اگر `./files` نباشد با یک پیام خطای صریح متوقف می‌شود، نه اینکه نصف‌کاره نصب کند. git ندارید؟ tarball را از [آخرین ریلیز](https://github.com/mortezabahmani/passwall-sentinel/releases/latest) بگیرید، روی روتر extract کنید و همان دستور را داخل آن بزنید.
 
 ```sh
 git clone https://github.com/mortezabahmani/passwall-sentinel.git
@@ -24,7 +24,7 @@ cd passwall-sentinel
 sh install.sh
 ```
 
-Installer فایل‌ها را در مسیرهای استاندارد کپی می‌کند، پوشهٔ `/etc/pwsentinel/` را برای بکاپ ماندگار می‌سازد، مقادیر UCI فعلی‌تان را نگه می‌دارد و فقط آپشن‌هایی را که وجود ندارند اضافه می‌کند، سه آپشنی را که هیچ‌وقت اثری نداشتند حذف می‌کند (`test_direct_dns`، `top_dns_count`، `bypass_mark`)، سرویس را فعال می‌کند و کش‌های LuCI را پاک می‌کند.
+ترتیب کار installer این است: اول با preflight سینتکس همهٔ ماژول‌های Lua و اسکریپت‌های shell را چک می‌کند، قبل از کپی هر چیزی؛ اگر `/etc/config/pwsentinel` از قبل باشد از آن در `/etc/pwsentinel/config-backup-<timestamp>.uci` بکاپ می‌گیرد؛ فایل‌ها (CLI، ماژول‌های Lua، init script، ACL مربوط به RPCD و ویوی LuCI) را در مسیرهای استاندارد کپی می‌کند و پوشهٔ `/etc/pwsentinel/` را برای بکاپ‌های ماندگار می‌سازد؛ مقادیر UCI فعلی‌تان را نگه می‌دارد و فقط آپشن‌هایی را که وجود ندارند از `defaults.lua` (با `config_migrate.lua`) اضافه می‌کند؛ سه آپشنی را که هیچ‌وقت اثری نداشتند حذف می‌کند (`test_direct_dns`، `top_dns_count`، `bypass_mark`)؛ سرویس را فعال و کش‌های LuCI را پاک می‌کند و در پایان `pwsentinel version` را به‌عنوان smoke test اجرا می‌کند.
 
 نصب تازه با `pwsentinel.main.enabled='0'` می‌آید؛ یعنی هنوز هیچ زمانی‌بندی‌ای فعال نیست. در LuCI به **Services → PassWall Sentinel** بروید:
 
@@ -233,7 +233,7 @@ config settings 'main'
     option best_direct_dns_protocol ''
 ```
 
-مقادیر در کد به بازه‌های امن clamp می‌شوند (تعداد پروب ۲ تا ۱۲، ترتیب درصدها degrade < healthy و…) تا اشتباه تایپی در UCI به یک `BROKEN` کاذب تبدیل نشود و به پیش‌فرض برگردد.
+مقادیر در کد به بازه‌های امن clamp می‌شوند (تعداد پروب ۲ تا ۱۲، ترتیب درصدها degrade < healthy و…) تا اشتباه تایپی در UCI به یک `BROKEN` کاذب تبدیل نشود و به پیش‌فرض برگردد. پیش‌فرض‌های shipped در `files/usr/share/pwsentinel/defaults.lua` زندگی می‌کنند و `scripts/check.sh` بررسی می‌کند که آن‌ها، این فایل، پیش‌فرض‌های فرم LuCI و fallbackهای `failsafe.sh` همه با هم یکی باشند.
 
 ## فایل‌های وضعیت
 
@@ -248,7 +248,7 @@ config settings 'main'
 | `benchmark.log/.pid`، `apply.log/.pid`، `health.log/.pid`، `rollback.log/.pid` | لاگ جاب‌های پس‌زمینه و poll پنل |
 | `failsafe_triggered` | نشانگر هنگام فعال‌بودن bypass اضطراری |
 
-فایل‌های ماندگار: `/etc/pwsentinel/backup_passwall2.uci` (به‌همراه `.prev.uci`) و `/etc/config/.pwsentinel_bypass` (فقط هنگام bypass فعال).
+فایل‌های ماندگار: ‏`/etc/pwsentinel/backup_passwall2.uci` (به‌همراه `.prev.uci`)، ‏`/etc/config/.pwsentinel_bypass` (فقط هنگام bypass فعال) و ‏`/etc/pwsentinel/config-backup-<timestamp>.uci` (بکاپ installer از UCI قبلی pwsentinel شما).
 
 ## محدودیت‌هایی که باید بدانید
 
@@ -262,6 +262,7 @@ config settings 'main'
 
 - [معماری](docs/ARCHITECTURE.fa.md) — اینترفیس ماژول‌ها، اسکیمای JSON، قفل‌ها، ACL.
 - [عیب‌یابی](docs/TROUBLESHOOTING.fa.md) — خطاهای دسترسی، کارت‌های کهنه، `LINK_DOWN` در برابر `BROKEN`، بازیابی bypass، مشکلات rollback.
+- [مشارکت](CONTRIBUTING.md) — ‏`scripts/check.sh` و تست‌های واحد، نحوهٔ بریدن ریلیز به‌صورت لوکال (بدون GitHub Actions) و احتیاط‌های تست روی روتر.
 
 ## لایسنس
 

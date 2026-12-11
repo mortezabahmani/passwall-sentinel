@@ -106,3 +106,21 @@ rm -f /etc/config/.pwsentinel_bypass
 ## در اسکریپت‌ها SSH ‏`Permission denied` می‌دهد
 
 این محدودسازی سرعت اتصال در Dropbear است، نه بد بودن credentialها. دستورها را در یک سشن بچ کنید یا چند ثانیه فاصله بیندازید.
+
+---
+
+## Installer در Preflight متوقف می‌شود، یا `./files not found`
+
+**نشانه‌ها:** ‏`Lua syntax error in ... - aborting, nothing was installed`، ‏`lua not found`، ‏`uci not found`، ‏`curl is required`، یا شکست smoke test ‏(`Installed binary does not run`) درست بعد از کپی.
+
+**معنی:** preflight *قبل* از کپی هر چیزی اجرا می‌شود، پس شکست سینتکس نصب قبلی را دست‌نخورده می‌گذارد — فایل را درست کنید و دوباره اجرا کنید. ‏`./files not found` یعنی `install.sh` را بیرون از درخت استخراج‌شده اجرا کرده‌اید (یک اسکریپت تکیِ دانلودشده installer نیست)؛ آن را از داخل یک clone یا یک tarball ریلیز اجرا کنید.
+
+**چک‌ها روی روتر:**
+
+```sh
+lua -v; command -v lua uci curl
+uci -q get pwsentinel.main.enabled
+ls /etc/pwsentinel/config-backup-*.uci   # بکاپ installer از کانفیگ قبلی
+```
+
+تنها وابستگی‌ای که installer خودش تلاش می‌کند نصب کند ‏`curl` است (`apk add curl` / ‏`opkg install curl`)؛ اگر چون روتر هنوز route ندارد شکست بخورد، دستی نصبش کنید و دوباره اجرا کنید. برگرداندن UCI قبلی pwsentinel یعنی کپی‌کردن جدیدترین ‏`config-backup-*.uci` به `/etc/config/pwsentinel`.

@@ -106,3 +106,21 @@ Snapshots live at `/etc/pwsentinel/backup_passwall2.uci` (previous generation: `
 ## SSH `Permission denied` during scripts
 
 That's Dropbear rate-limiting rapid connections, not bad credentials. Batch commands into one session or space them a few seconds apart.
+
+---
+
+## Installer stops at Preflight, or `./files not found`
+
+**Symptoms:** `Lua syntax error in ... - aborting, nothing was installed`, `lua not found`, `uci not found`, `curl is required`, or a failed smoke test (`Installed binary does not run`) right after copying.
+
+**Meaning:** preflight runs *before* anything is copied, so a syntax failure leaves the previous install untouched — fix the file and re-run. `./files not found` means you ran `install.sh` outside the extracted tree (a bare downloaded script is not an installer); run it from inside a clone or a release tarball.
+
+**Checks on the router:**
+
+```sh
+lua -v; command -v lua uci curl
+uci -q get pwsentinel.main.enabled
+ls /etc/pwsentinel/config-backup-*.uci   # installer backup of the previous config
+```
+
+Missing `curl` is the only dependency the installer tries to install itself (`apk add curl` / `opkg install curl`); if that fails because the router has no route yet, install it manually and re-run. Restoring the previous `pwsentinel` UCI is just copying the newest `config-backup-*.uci` back to `/etc/config/pwsentinel`.

@@ -379,7 +379,7 @@ return view.extend({
 			html += '</table></div><br><br>';
 
 			// --- TABLE 3: IRANIAN DOMESTIC & ANTI-SANCTION RESOLVERS ---
-			html += '<h3>🇮🇷 Domestic Iranian Resolvers (سامانه‌های تحریم‌شکن - صرفاً جهت اطلاع)</h3>';
+			html += '<h3>🇮🇷 Domestic Iranian Resolvers (Anti-Sanction Services - Reference Only)</h3>';
 			html += '<p style="color:#6c757d;margin-bottom:8px;">Domestic anti-sanction services (Shecan, Electro, Radar Game, 403.online, Begzar) are tested for informational reference only. As per router security policy, domestic resolvers are strictly prohibited from being applied as primary or direct DNS to prevent DNS tampering, ISP surveillance, and certificate breakage.</p>';
 			html += '<div class="table" style="width:100%; overflow-x:auto;">' +
 				'<table class="table cbi-section-table" style="width:100%;">' +

@@ -27,6 +27,7 @@ if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
 else
     git tag "${TAG}"
     echo "created tag ${TAG}"
+    git push origin "${TAG}" || echo "warning: tag created locally but not pushed; run: git push origin ${TAG}"
 fi
 
 git archive --format=tar.gz --output="${TARBALL}" "${TAG}"
